@@ -145,50 +145,33 @@ WSL を再起動して `/tmp` が消えると、EK と AK も消える。
 
 ### 2.5 Reference Value（golden）
 
-既知の正常状態で 1 回 attestation を行い、§5.2 の検査 1〜5 がすべて通った応答の `unsigned-pcr-values` を golden として保存する。
+既知の正常状態で 1 回 attestation を行い、§5.2 の検査 1〜5 と 8 が通った応答（`reply.xml`）を、そのまま golden として保存する。
 これは「保存した時点の状態を信頼する」という前提に立っている。この前提は README と結果の記録に明記する。
-event log を replay して期待値を作る方法は [06](06_future_extensions.md) §1 で扱う。
+event log を replay して期待値を作る方法は [06](06_future_extensions.md) §1 で扱う。golden の形式も、そのとき XML / SWID / CoSWID の
+Reference Value に差し替える。それまでは、新しい形式を作らずに RFC 9684 の応答そのものを使う（`rats-verify` は応答と同じコードで読む）。
 
-`build/verifier/ref-values/pcrs-sha256.json`（作業ディレクトリは §5.1）:
+`build/verifier/ref-values/golden.xml`（作業ディレクトリは §5.1）。`rats-verify`（§5.2）はこのうち次の要素だけを読む。
 
-```json
-{
-  "certificate-name": "ak-cert-0",
-  "hash": "sha256",
-  "captured": "2026-10-05T00:00:00+09:00",
-  "note": "u-boot_measuredboot.elf + ubuntu-24.04.4-preinstalled-server-riscv64.img",
-  "pcrs": {
-    "0": "<64 桁の hex>",
-    "1": "<64 桁の hex>",
-    "7": "<64 桁の hex>"
-  }
-}
-```
-
-`rats-verify`（§5.2）はこのファイルを次のように読む。
-
-| キー | 扱い |
+| 要素 | 扱い |
 |---|---|
-| `hash` | 必須。`sha1`、`sha256`、`sha384`、`sha512` のどれか。この bank の PCR だけを照合する |
-| `pcrs` | 必須。PCR 番号（10 進の文字列）→ 値（hex）。値の長さは `hash` のダイジェスト長 |
-| `certificate-name` | 任意。あれば応答の `certificate-name` と一致しなければならない |
-| `captured`、`note` | 記録用。検査には使わない |
+| `certificate-name` | 必須。応答の `certificate-name` と一致しなければならない |
+| `unsigned-pcr-values` | 必須（PCR 値が 1 つ以上）。bank（`tpm20-hash-algo`）と PCR 番号の組ごとに、応答の値と照合する |
+| `quote-data`、`quote-signature` など | 読まない（保存する前に検査 1〜5、8 で確かめてある） |
 
 - golden に入れた PCR は、検査 4 で「quote に含まれていなければならない PCR」になる（Verifier が期待する selection は golden で決まる。§5.2）。
 - golden に入れていない PCR は、quote に含まれていても検査 6 で「未評価」になる。
   例えば PCR 9 の変化（§6.2 の E-5）を検出するには、PCR 0〜10 を要求した応答から golden を作る。
+- golden が `<rpc-error>` だったり、XML や base64 として読めなかったりしたら、入力の誤り（終了コード 2）にする。
 
-作り方（host、作業ディレクトリ `build/verifier/` で）。`rats-verify` の結果の `pcrs.<hash>` が、そのまま `pcrs` の形になっている。
-検査 1〜5 と 8 が ok であることを確かめてから保存する（golden が無いので、結果そのものは INCOMPLETE になる）。
+作り方（host、作業ディレクトリ `build/verifier/` で）。検査 1〜5 と 8 が ok であることを確かめてから保存する
+（golden が無いので、結果そのものは INCOMPLETE になる）。取った日時と構成（例: `u-boot_measuredboot.elf + ubuntu-24.04.4-preinstalled-server-riscv64.img`）は
+結果の記録に書く。
 
 ```bash
 ../rats-verify --reply out/reply.xml --nonce out/nonce.bin \
-    --ak enroll/ak-cert-0.pem --ak-qname enroll/ak-cert-0.qname > out/result.json
-jq -e '[.checks.signature, .checks.magic_type, .checks.nonce, .checks.pcr_select, .checks.pcr_digest,
-        .checks.qualified_signer] | all(startswith("ok"))' out/result.json      # true でなければ保存しない
-jq --arg note "u-boot_measuredboot.elf + ubuntu-24.04.4-preinstalled-server-riscv64.img" \
-   '{"certificate-name": .["certificate-name"], hash: "sha256", captured: (now | todate), note: $note, pcrs: .pcrs.sha256}' \
-   out/result.json > ref-values/pcrs-sha256.json
+    --ak enroll/ak-cert-0.pem --ak-qname enroll/ak-cert-0.qname
+# signature、magic_type、nonce、pcr_select、pcr_digest、qualified_signer の行が ok で始まることを確かめる
+cp out/reply.xml ref-values/golden.xml
 ```
 
 ## 3. Attester: `rats-attester.so`（sysrepo-plugind の plugin）
@@ -469,7 +452,7 @@ journalctl -u sysrepo-plugind -f
 
 - `dev-tpmrm0.device` が無い環境での drop-in の書き方は [02](02_netopeer2_systemd.md) §3 にある。
 - plugin が読み込まれたかは [02](02_netopeer2_systemd.md) §5 の 7、8 で確かめる。
-- ルートの CMake は Verifier（`verifier/`、§5.2）も構成する（`option(BUILD_VERIFIER)`）。expat、json-c、tss2-mu の dev パッケージがそろっているときだけ
+- ルートの CMake は Verifier（`verifier/`、§5.2）も構成する（`option(BUILD_VERIFIER)`）。expat、tss2-mu の dev パッケージがそろっているときだけ
   既定で ON になり、guest にそれらが無ければ `rats-verify: not built` と出して attester だけを構成する。`rats-verify` には install の規則が無いので、
   guest でビルドされても `make install` には影響しない。`-DBUILD_VERIFIER=OFF` で明示的に外せる。
 
@@ -588,8 +571,7 @@ build/
     ├── templates/challenge.xml.tmpl  # ソースからコピー（§4.1）
     ├── enroll/                       # AK の公開情報（§2.3）
     ├── ref-values/                   # golden（§2.5）
-    ├── state/                        # 前回の clockInfo（rats-verify --state が作る）
-    └── out/                          # nonce.bin、challenge.xml、reply.xml、結果の JSON、--dump の出力
+    └── out/                          # nonce.bin、challenge.xml、reply.xml、--dump の出力
 ```
 
 | 入力 | 出所 |
@@ -597,18 +579,16 @@ build/
 | `out/reply.xml` | netopeer2-cli の `--out`（`<rpc-reply>` 付きでも、応答の要素だけでもよい） |
 | `out/nonce.bin` | §4.2 で生成したもの。送った `challenge.xml` そのものは入力にしない（nonce があれば足りる。期待する PCR selection は golden から取る） |
 | `enroll/ak-cert-0.pem`、`enroll/ak-cert-0.qname` | §2.3 で登録したもの |
-| `ref-values/pcrs-sha256.json` | §2.5 |
-| `state/ak-cert-0.json` | 前回の clockInfo（無ければ初回。`rats-verify` が作る） |
+| `ref-values/golden.xml` | §2.5 |
 
 - `build/` は git の管理外（`.gitignore`）なので、作業ディレクトリのものはどれも commit されない。
-- **`build/` を消すと、`enroll/`、`ref-values/`、`state/` も消える。** `out/` は作り直せる。`state/` が消えると、次の 1 回は
-  巻き戻しの比較をせずに初回として扱う。`enroll/` と `ref-values/` は、既知の正常状態でしか作り直せない（§2.3、§2.5）。
-  `build/` を作り直す前に控えを取る。
+- **`build/` を消すと、`enroll/`、`ref-values/` も消える。** `out/` は作り直せる。`enroll/` と `ref-values/` は、
+  既知の正常状態でしか作り直せない（§2.3、§2.5）。`build/` を作り直す前に控えを取る。
 
 ```bash
 # host
 cd ~/github/tpm-remote-attestation-netopeer2
-tar czf ~/verifier-data-$(date +%Y%m%d).tgz -C build/verifier enroll ref-values state
+tar czf ~/verifier-data-$(date +%Y%m%d).tgz -C build/verifier enroll ref-values
 # build/ を作り直して cmake .. を実行したあと
 tar xzf ~/verifier-data-<日付>.tgz -C build/verifier
 (cd build/verifier/enroll && sha256sum -c ENROLLED.sha256)
@@ -616,12 +596,11 @@ tar xzf ~/verifier-data-<日付>.tgz -C build/verifier
 
 ### 5.2 `rats-verify`（C）
 
-`verifier/src/rats-verify.c`（1 ファイル）。C で書く。依存は次の 4 つ。
+`verifier/src/rats-verify.c`（1 ファイル）。C で書く。依存は次の 3 つ。
 
 | ライブラリ | 用途 |
 |---|---|
-| expat（`libexpat1-dev`） | reply.xml の読み取り。名前空間付きで小さな木を作る。DOCTYPE は拒否する |
-| json-c（`libjson-c-dev`） | golden、state の読み書きと、結果の JSON |
+| expat（`libexpat1-dev`） | reply.xml と golden（§2.5。同じ形の reply.xml）の読み取り。名前空間付きで小さな木を作る。DOCTYPE は拒否する |
 | tss2-mu（`libtss2-dev`） | `Tss2_MU_TPM2B_ATTEST_Unmarshal`、`Tss2_MU_TPMS_ATTEST_Unmarshal`、`Tss2_MU_TPMT_SIGNATURE_Unmarshal`（tpm2_checkquote と同じ） |
 | libcrypto（`libssl-dev`） | 署名の検証（`EVP_PKEY_verify`）、SHA-256 |
 
@@ -635,7 +614,7 @@ tar xzf ~/verifier-data-<日付>.tgz -C build/verifier
 - 署名の検証の手順は tpm2_checkquote の `verify()` に合わせる（TPMS_ATTEST のダイジェストに `EVP_PKEY_verify`。戻り値が 1 のときだけ成功）。
   ただし tpm2_checkquote のように RSA の padding を順に試すことはせず、TPMT_SIGNATURE の sigAlg に従う。
 
-ビルドはルートの CMake に含まれる（`option(BUILD_VERIFIER)`。4 つのライブラリが見つかったときだけ既定で ON）。
+ビルドはルートの CMake に含まれる（`option(BUILD_VERIFIER)`。3 つのライブラリが見つかったときだけ既定で ON）。
 `verifier/` 単独でも構成できる。どちらでも、実行ファイルは build ディレクトリの直下に、作業ディレクトリ（§5.1）は `<build>/verifier/` にできる。
 
 ```bash
@@ -651,40 +630,39 @@ cmake .. && make           # build/rats-verify と build/verifier/（attester �
 # host（作業ディレクトリ build/verifier/ で）
 ../rats-verify --reply out/reply.xml --nonce out/nonce.bin \
     --ak enroll/ak-cert-0.pem --ak-qname enroll/ak-cert-0.qname \
-    --golden ref-values/pcrs-sha256.json --state state/ak-cert-0.json \
+    --golden ref-values/golden.xml \
     [--dump out/]        # tpm2_checkquote 用のファイルを書き出す（§5.3）
 # 終了コード: 0 = PASS、1 = FAIL（golden が無く PASS にできない INCOMPLETE も 1）、2 = 入力の誤り
 ```
 
 `--reply`、`--nonce`、`--ak` は必須。`--ak-qname` と `--golden` を省くと、その検査は「未評価」になり、結果は PASS ではなく **INCOMPLETE** になる
-（§5.4: golden が無いときに PASS にしない）。`--state` を省くと、巻き戻しの比較は行わない。
+（§5.4: golden が無いときに PASS にしない）。
 
 **ソースの構成**（`verifier/`）:
 
 | 部分 | 関数 | 内容 |
 |---|---|---|
-| 入力 | `load_inputs()` | nonce、AK の PEM（`PEM_read_bio_PUBKEY`）、qualified name、golden、前回の state を読む |
+| 入力 | `load_inputs()` | nonce、AK の PEM（`PEM_read_bio_PUBKEY`）、qualified name、golden（`load_response()` と `read_pcr_values()` で読む）を読む |
 | XML | `xml_parse()`、`xml_child()`、`xml_find()`、`xml_hash_algo()` | expat で名前空間付きの木を作る。`xml_hash_algo()` は identityref（`taa:TPM_ALG_SHA256`）の prefix を xmlns の宣言で解決し、ietf-tcg-algs の identity か確かめる |
-| 応答 | `load_reply()`、`reply_is_rpc_error()`、`decode_binary_leaf()` | `<rpc-error>` の検出、`tpm20-attestation-response` の取り出し、binary（base64）の復号 |
+| 応答 | `load_response()`、`read_pcr_values()`、`load_reply()`、`reply_is_rpc_error()`、`decode_binary_leaf()` | `<rpc-error>` の検出、`tpm20-attestation-response` の取り出し、`unsigned-pcr-values` の読み取り、binary（base64）の復号。前の 2 つは golden にも使う |
 | 構造体 | `unmarshal_structures()` | quote-data → TPM2B_ATTEST → TPMS_ATTEST、quote-signature → TPMT_SIGNATURE（tss2-mu） |
 | 検査 | `check_signature()`、`check_magic_type()`、`check_nonce()`、`check_pcr_select()`、`check_pcr_digest()`、`check_golden()`、`check_clock()`、`check_qualified_signer()` | 下の検査 1〜8 |
-| 出力 | `result_json()`、`write_dump()`、`update_state()` | 結果の JSON、`--dump`（§5.3）、state の更新 |
+| 出力 | `print_result()`、`write_dump()` | 結果のテキスト、`--dump`（§5.3） |
 | ビルド | `CMakeLists.txt` | `add_executable(rats-verify)`。作業ディレクトリ（§5.1）を作り、`make_challenge.sh` とテンプレートをコピーする。ルートの CMake から入るほか、`verifier/` 単独でも構成できる |
 
 **処理の流れ**（`main()`）:
 
 1. 引数を読む（`getopt_long`）。`--reply`、`--nonce`、`--ak` が無ければ終了コード 2。
 2. `load_inputs()`。ファイルが読めない、nonce が 1〜64 バイトでない、AK が PEM の公開鍵でない、qualified name が 4 バイト未満、
-   golden や state が JSON のオブジェクトでない、golden の `hash` や `pcrs` が無い、のどれかなら終了コード 2。
+   golden が reply.xml として読めない（`<rpc-error>`、`certificate-name` や PCR 値が無い、base64 が正しくない）、のどれかなら終了コード 2。
 3. `load_reply()`。XML として読めない、`tpm20-attestation-response` が無い、2 つ以上ある（feature `mtpm` は使わない）、のどれかなら終了コード 2。
    応答が `<rpc-error>` だったり、必要な要素が無かったり、base64 として正しくない（余りのビットが 0 でないものも拒否する）ときは、
    全項目を「reply unusable」として FAIL にし、終了コード 1。
 4. `unmarshal_structures()`。unmarshal できない、余りのバイトがある、署名の方式やハッシュが扱えない、のどれかなら 3 と同じく FAIL。
 5. 検査 1〜8 を順に行う。5 は 4 が作った PCR 値の連結を使い、6 は 5 が ok のときだけ行う。
-   前回の state に `clock`、`resetCount`、`restartCount` が無いときは、検査 7 の時点で終了コード 2。
 6. 結果を決める。FAIL が 1 つでもあれば FAIL、無くて「未評価」が 1 つでもあれば INCOMPLETE、すべて ok なら PASS。
-7. `--dump` があれば 3 つのファイルを書く。結果が FAIL でなく `--state` があれば state を書く。結果の JSON を標準出力に出す。
-   終了コードは PASS なら 0、FAIL と INCOMPLETE は 1。`--dump` や state のファイルが書けなければ終了コード 2。
+7. `--dump` があれば 3 つのファイルを書く。結果を標準出力に出す。
+   終了コードは PASS なら 0、FAIL と INCOMPLETE は 1。`--dump` のファイルが書けなければ終了コード 2。
 
 ファイルは 16 MiB までしか読まない。XML の DOCTYPE は拒否する（NETCONF のメッセージには現れず、実体の展開による攻撃の入口になるため）。
 
@@ -725,64 +703,39 @@ quote-signature = TPMT_SIGNATURE (ECDSA)
 | 4 | pcrSelect | challenge.xml を使わず、quote の pcrSelect を次と照合する。(a) `unsigned-pcr-values` と一致する（選ばれた PCR の値がすべてあり、余計な PCR や重複が無く、値の長さが bank のダイジェスト長である）。(b) golden があれば、golden の bank と PCR がすべて quote に含まれる（Verifier が期待する selection は golden で決まる） | 要求と異なる PCR の quote、golden が要求する PCR の欠け |
 | 5 | pcrDigest | `unsigned-pcr-values` を selection の順（bank の順、各 bank の中は PCR 番号の昇順）に連結し、署名のハッシュでダイジェストにして `pcrDigest` と一致する（TPM2_Quote は AK の scheme のハッシュで pcrDigest を作る。tpm2_checkquote も同じ） | unsigned-pcr-values の改ざん |
 | 6 | Reference Value | 5 が通った PCR 値が golden と一致する。golden に無い PCR は「未評価」として報告する。golden の `certificate-name` が応答と違えば失敗。`--golden` が無い、または golden に quote の PCR が 1 つも無ければ「未評価」（結果は INCOMPLETE） | 構成の変化、改ざんされた起動 |
-| 7 | clockInfo | `safe == 1`。前回の state より `resetCount` が小さい、同じ `resetCount` で `clock` が減っている、同じ `resetCount` で `restartCount` が減っている、のどれかなら FAIL。`resetCount` が増えていたら「再起動を検出」と報告する（FAIL ではない）。結果が FAIL でなければ state を更新する（署名と nonce が確認できた clockInfo だけを記録する） | 状態の巻き戻し |
+| 7 | clockInfo | `safe == 1`。`clock`、`resetCount`、`restartCount` は結果に記録する（前回の quote との比較はしない。応答の新しさは検査 3 の nonce で確かめる） | TPM の中での clock の巻き戻し |
 | 8 | qualifiedSigner | `ak-cert-0.qname` と一致する | 登録していない鍵による quote |
 
 `firmwareVersion` と `up-time` は記録するだけにする。
 応答が `<rpc-error>` だったり、base64 や TPM の構造体として読めないときは、全項目を「reply unusable」として FAIL にする。
 
-結果は JSON で標準出力に出す（2026-10-14 の実際の出力。golden が無いので INCOMPLETE）。
+結果はテキストで標準出力に出す（形の例。値は 2026-10-14 の応答のもの。golden が無いので INCOMPLETE）。
 
-```json
-{
-  "result":"INCOMPLETE",
-  "certificate-name":"ak-cert-0",
-  "checks":{
-    "signature":"ok (ECDSA/sha256 over TPMS_ATTEST, 145 bytes, with enroll/ak-cert-0.pem)",
-    "magic_type":"ok (magic 0xff544347, type 0x8018 quote)",
-    "nonce":"ok (extraData == out/nonce.bin, 32 bytes)",
-    "pcr_select":"ok (sha256:0,1,2,3,4,5,6,7, 8 PCRs, all present in unsigned-pcr-values)",
-    "pcr_digest":"ok (sha256 over 256 bytes of PCR values == pcrDigest)",
-    "golden":"not evaluated (no --golden: reference values are required for PASS)",
-    "clock":"ok (safe=1; first run, state/ak-cert-0.json will be created)",
-    "qualified_signer":"ok (qualifiedSigner == enroll/ak-cert-0.qname)"
-  },
-  "clock":{ "clock":7759468, "resetCount":1, "restartCount":0, "safe":1 },
-  "up_time":7731,
-  "firmware_version":"0x2019102300163636",
-  "qualified_signer":"000b5ff9...4a83da99",
-  "pcr_select":"sha256:0,1,2,3,4,5,6,7",
-  "pcr_digest":"04339fae...0a9cc47c",
-  "pcrs":{ "sha256":{ "0":"a1ae9868...58cb2ce6", "1":"691210af...516406ba", "...":"..." } }
-}
+```text
+signature        ok (ECDSA/sha256 over TPMS_ATTEST, 145 bytes, with enroll/ak-cert-0.pem)
+magic_type       ok (magic 0xff544347, type 0x8018 quote)
+nonce            ok (extraData == out/nonce.bin, 32 bytes)
+pcr_select       ok (sha256:0,1,2,3,4,5,6,7, 8 PCRs, all present in unsigned-pcr-values)
+pcr_digest       ok (sha256 over 256 bytes of PCR values == pcrDigest)
+golden           not evaluated (no --golden: reference values are required for PASS)
+clock            ok (safe=1, clock 7759468 ms, resetCount 1, restartCount 0)
+qualified_signer ok (qualifiedSigner == enroll/ak-cert-0.qname)
+pcr sha256 0 a1ae9868...58cb2ce6
+pcr sha256 1 691210af...516406ba
+...
+result INCOMPLETE
 ```
 
-| キー | 内容 |
+| 行 | 内容 |
 |---|---|
-| `result` | `PASS`、`FAIL`、`INCOMPLETE` |
-| `checks` | 検査 1〜8 の結果。`ok (...)`、`FAIL (...)`、`not evaluated (...)` のどれかで始まる |
-| `clock`、`up_time`、`firmware_version`、`qualified_signer`、`pcr_select`、`pcr_digest` | quote と応答から取り出した値（記録用） |
-| `pcrs` | `unsigned-pcr-values` を bank ごとに hex にしたもの。検査 1〜5 が通った応答なら、ここから §2.5 の golden を作れる |
-| `dump` | `--dump` のときだけ。書いたファイルのパスと、そのまま実行できる tpm2_checkquote のコマンド（§5.3） |
-| `error` | 応答を読めなかったときだけ。その理由 |
-
-**state ファイル**（`state/<certificate-name>.json`。`rats-verify` が一時ファイルに書いてから rename する）:
-
-```json
-{
-  "certificate-name":"ak-cert-0",
-  "qualified_signer":"000b5ff9...4a83da99",
-  "clock":7759468, "resetCount":1, "restartCount":0, "safe":1,
-  "firmware_version":"0x2019102300163636",
-  "up_time":7731,
-  "updated":"2026-10-14T07:26:24Z",
-  "result":"INCOMPLETE"
-}
-```
+| 検査名で始まる 8 行 | 検査 1〜8 の結果。`ok (...)`、`FAIL (...)`、`not evaluated (...)` のどれか。応答を読めなかったときは、その理由が `FAIL (reply unusable: ...)` に入る |
+| `pcr <bank> <PCR 番号> <hex>` | `unsigned-pcr-values`（selection の bank の順）。TPM の構造体を読めたときだけ |
+| `tpm2_checkquote ...` | `--dump` のときだけ。そのまま実行できる tpm2_checkquote のコマンド（§5.3） |
+| `result` | `PASS`、`FAIL`、`INCOMPLETE`。最後の行 |
 
 ### 5.3 `tpm2_checkquote` による二重確認
 
-`rats-verify --dump out/` は、次の 3 つのファイルを書き出す。結果の JSON の `dump.tpm2_checkquote` に、そのまま実行できるコマンドが入る。
+`rats-verify --dump out/` は、次の 3 つのファイルを書き出し、`tpm2_checkquote` で始まる行に、そのまま実行できるコマンドを出す。
 
 - `quote.msg`: TPM2B_ATTEST から先頭 2 バイトを除いた TPMS_ATTEST
 - `quote.sig`: TPMT_SIGNATURE（tpm2-tools の tss 形式と同じ）
@@ -834,7 +787,7 @@ netopeer2-cli を expect などで駆動するスクリプトを作る（[06](06
 | N-1 | 基本 | §4.2 → §5.2 | PASS。8 項目すべて ok（golden を作るまでは INCOMPLETE。2026-10-14 に 7 項目 ok を確認） |
 | N-2 | 繰り返し | N-1 を 3 回続けて行う | 毎回 PASS。nonce、quote-data、署名は毎回異なる |
 | N-3 | selection の省略 | `tpm20-pcr-selection` を書かずに送る | `tpm20-pcr-bank` の全 PCR（0〜10）について応答し、PASS |
-| N-4 | 再起動 | guest を再起動（QEMU を起動し直す）してから N-1 | PASS。clock は「再起動を検出」（resetCount が増える） |
+| N-4 | 再起動 | guest を再起動（QEMU を起動し直す）してから N-1 | PASS。clock の行の resetCount が再起動前より増えている |
 | N-5 | 二重確認 | N-1 の応答で §5.3 を実行する | tpm2_checkquote も成功する |
 | N-6 | ローカル | guest で `sudo sysrepocfg --rpc=challenge.xml` | 出力が表示される |
 
@@ -857,15 +810,14 @@ netopeer2-cli を expect などで駆動するスクリプトを作る（[06](06
 | E-13 | plugin の停止 | guest で `sudo systemctl stop sysrepo-plugind` を実行してから送る | rpc-error `operation-failed`（購読者がいない） |
 | E-14 | 出力の leafref | running から `certificate[name='ak-cert-0']` を消してから送る | rpc-error（出力の検証に失敗する）。確認したら元に戻す |
 | E-15 | swtpm の状態の消失 | swtpm の状態を作り直し、`provision_ak.sh` を実行してから送る | FAIL（signature、qualified_signer）。§2.3 の登録をやり直せば PASS に戻る |
-| E-16 | clock の巻き戻し | state ファイルの `clock` を今回の quote より大きく書き換えて検証する（`resetCount` を大きくする形も行う） | FAIL（clock） |
 
-`rats-verify` だけで行える異常系（E-1〜E-4、E-6、E-16）は、2026-10-14 に N-1 の応答を書き換えたコピー（作業用ディレクトリ）で確かめ、
-期待どおりの検査が FAIL になった。E-2 は quote-data の qualifiedSigner の中の 1 バイトを書き換えたので、qualified_signer も FAIL になった。
+`rats-verify` だけで行える異常系（E-1〜E-4、E-6）は、2026-10-14 に N-1 の応答を書き換えたコピー（作業用ディレクトリ）で確かめ、
+期待どおりの検査が FAIL になった（golden を JSON で持ち、`--state` があった時点の実装。E-16 の clock の巻き戻しは、`--state` の廃止とともにテスト計画から外した）。E-2 は quote-data の qualifiedSigner の中の 1 バイトを書き換えたので、qualified_signer も FAIL になった。
 E-6 は、PCR 9 を含む golden を渡して確かめた。guest 側の操作が要るもの（E-5、E-7〜E-15）は未実施。
 
 ### 6.3 記録すること
 
-- 各テストの reply.xml、rats-verify の JSON、netopeer2-server と sysrepo-plugind のログ（`journalctl -u netopeer2-server -u sysrepo-plugind --since ...`）
+- 各テストの reply.xml、rats-verify の標準出力、netopeer2-server と sysrepo-plugind のログ（`journalctl -u netopeer2-server -u sysrepo-plugind --since ...`）
 - Quote にかかった時間（rats-attester.so が、Quote と PCR_Read の所要時間を ms 単位で INF のログに出す。sysrepo-plugind を `-v3` で動かす）。swtpm と TCG の環境での目安になる
 - 記録の置き場所は `tests/results/<日付>/<テスト ID>/`（`tests/README.md`）
 

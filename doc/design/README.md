@@ -22,7 +22,7 @@ RFC 9684 の YANG モジュール `ietf-tpm-remote-attestation` に定義され�
 |                                                                                          |
 |  Verifier                                                                                |
 |   netopeer2-cli ── user-rpc ──┐     rats-verify (C) ── enroll/ak-cert-0.pem              |
-|   (--content challenge.xml)    │                     └─ ref-values/pcrs-sha256.json      |
+|   (--content challenge.xml)    │                     └─ ref-values/golden.xml            |
 |                               │ NETCONF over SSH (RFC 6241 / RFC 6242)                   |
 |                       localhost:8300                                                     |
 |                               │                                                          |
@@ -81,7 +81,7 @@ RFC 9684 の YANG モジュール `ietf-tpm-remote-attestation` に定義され�
 | Attester の実装 | sysrepo-plugind の plugin `rats-attester.so`（`/usr/local/lib/sysrepo-plugind/plugins/`） |
 | Attester の設定 | `/etc/rats-attester.conf` |
 | Verifier の実装 | C の `rats-verify`（`verifier/src/rats-verify.c`。host でビルドし、作業ディレクトリ `build/verifier/` から `../rats-verify` を実行する。[05](05_challenge_response.md) §5.2） |
-| Verifier のファイル | 作業ディレクトリ `build/verifier/`（cmake の構成時にできる。[05](05_challenge_response.md) §5.1）の `enroll/`（AK の公開情報）、`ref-values/pcrs-sha256.json`（golden）、`state/<certificate-name>.json`（前回の clockInfo）、`out/`（nonce、challenge、reply）。`build/` を消すと一緒に消える |
+| Verifier のファイル | 作業ディレクトリ `build/verifier/`（cmake の構成時にできる。[05](05_challenge_response.md) §5.1）の `enroll/`（AK の公開情報）、`ref-values/golden.xml`（golden。既知の正常状態で取った reply.xml）、`out/`（nonce、challenge、reply）。`build/` を消すと一緒に消える |
 | EK と AK の公開情報 | guest の `~/tpm-remote-attestation-netopeer2/build/keys/`（cmake の構成時にコピーされる `build/provision_ak.sh` を sudo なしで実行して書き出す。[05](05_challenge_response.md) §2.2） |
 | guest の NETCONF ポート | 830（netopeer2 の既定。`merge_config.sh` はポートを指定せず、ietf-netconf-server の既定値 830 が使われる） |
 | host から見たポート | `localhost:8300`（QEMU の `hostfwd=tcp::8300-:830`） |
@@ -161,7 +161,7 @@ guest にも同じ commit を入れる（[01](01_build_netconf_stack.md) §3）�
 | QEMU | `~/qemu/build/qemu-system-riscv64`（11.0.50。`-machine virt -m 4G -smp 2`） |
 | u-boot | v2025.10。`CONFIG_EFI_TCG2_PROTOCOL=y`。PCR 0、1、2、4、5、7 を extend し、separator は PCR 0〜7 に入る。PCR 8〜9 は GRUB によるものとみられる |
 | host の TPM ライブラリ | libtss2 4.0.1（esys、mu、rc、tctildr）、swtpm 0.7.3、tpm2-tools 5.6（apt。PCR を 8 個以上選ぶと tpm2_checkquote が失敗する。[05](05_challenge_response.md) §5.3）。ソースは `~/github/tpm2-tools`（5.8-rc1） |
-| host の Verifier のライブラリ | expat 2.6.1、json-c 0.17、OpenSSL 3.0.13（libcrypto）、tss2-mu 4.0.1。golden を作るときに jq 1.7 を使う |
+| host の Verifier のライブラリ | expat 2.6.1、OpenSSL 3.0.13（libcrypto）、tss2-mu 4.0.1 |
 | guest の TPM ツール | tpm2-tools（`bin/create_quote_certificate.sh` で使っていた） |
 | 依存パッケージのスクリプト | `~/github/bin/libnetconf2_need_package.sh`（libyang と libnetconf2 のビルドに必要なもの） |
 | RFC | `doc/` に RFC 6241、6242、7950、9334、9683、9684 の PDF がある |
@@ -219,8 +219,7 @@ build/
     ├── make_challenge.sh         # ソースからコピー（05 §4.2）
     ├── templates/challenge.xml.tmpl
     ├── enroll/                   # AK の公開情報 ak-cert-0.{pem,name,qname}（05 §2.3）
-    ├── ref-values/               # Reference Value（golden）。pcrs-sha256.json（05 §2.5）
-    ├── state/                    # clockInfo の履歴
+    ├── ref-values/               # Reference Value（golden）。golden.xml（05 §2.5）
     └── out/                      # nonce.bin、challenge.xml、reply.xml、--dump の出力
 ```
 

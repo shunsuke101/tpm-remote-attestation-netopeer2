@@ -5,12 +5,14 @@
  * 使い方:
  *   rats-verify --reply out/reply.xml --nonce out/nonce.bin \
  *       --ak enroll/ak-cert-0.pem --ak-qname enroll/ak-cert-0.qname \
- *       --golden ref-values/pcrs-sha256.json --state state/ak-cert-0.json [--dump out/]
+ *       --golden ref-values/golden.xml [--dump out/]
  *   終了コード: 0 = PASS、1 = FAIL（golden が無く PASS にできない INCOMPLETE も 1）、2 = 入力の誤り
- *
+ *   ref-valuesにmanifestが必要な時に必要になる
  * 送った challenge.xml は入力にしない。nonce は --nonce で渡し、PCR selection の期待値は golden（ref-values）から取る。
+ * golden は既知の正常状態で取った reply.xml（certificate-name と unsigned-pcr-values だけを読む。05 §2.5）。
+ * 結果は検査ごとに 1 行のテキストで標準出力に出す（最後の行が "result PASS|FAIL|INCOMPLETE"）。
  *
- * 依存: expat（XML）、json-c（golden、state、結果の出力）、tss2-mu（TPM2B_ATTEST / TPMS_ATTEST / TPMT_SIGNATURE の unmarshal）、
+ * 依存: expat（XML）、tss2-mu（TPM2B_ATTEST / TPMS_ATTEST / TPMT_SIGNATURE の unmarshal）、
  *       libcrypto（署名の検証、ハッシュ）。
  * 参考: ~/github/tpm2-tools/tools/misc/tpm2_checkquote.c（署名の検証、nonce、magic、pcrDigest の照合の手順）
  *
@@ -21,10 +23,12 @@
  *   4 pcr_select       pcrSelect が unsigned-pcr-values と一致し、golden が要求する PCR をすべて含む
  *   5 pcr_digest       unsigned-pcr-values を selection の順に連結したハッシュ == pcrDigest
  *   6 golden           5 が通った PCR 値 == golden（golden に無い PCR は「未評価」。golden が無ければ PASS にしない）
- *   7 clock            safe == 1。前回の state と比べて resetCount / clock が巻き戻っていない（resetCount の増加は「再起動を検出」）
+ *   7 clock            safe == 1（clock、resetCount、restartCount は結果に記録するだけ）
  *   8 qualified_signer qualifiedSigner == ak-cert-0.qname
  *
- * openssh-portable/auth-options.c の verify() にあった欠陥（署名の失敗で続行、pcrDigest の未照合、golden の TOFU）は繰り返さない（§5.4）。
+ *
+ *clock --stateの部分が必要か、json-cのgolden、state、結果の出力をする必要があるか？tpm2_checkquoteのquote.pcrは、pcrの値を連結して、それを出力することにする、quote.pcrsを出力する
+ *quote-dataを取得し、quote-sig検証する、
  */
 #include <errno.h>
 #include <getopt.h>
@@ -35,11 +39,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <time.h>
 #include <unistd.h>
 
 #include <expat.h>
-#include <json-c/json.h>
 #include <openssl/ec.h>
 #include <openssl/ecdsa.h>
 #include <openssl/err.h>
@@ -60,6 +62,119 @@
 #define MAX_FILE    (16u * 1024 * 1024)     /* 読み込むファイルの上限 */
 #define MAX_PCR_VALUES (TPM2_NUM_PCR_BANKS * TPM2_MAX_PCRS)
 
+/* ハッシュアルゴリズム（TPM2_ALG_ID ↔ 名前、digest の長さ、OpenSSL の EVP_MD） */
+static const struct alg {
+    TPM2_ALG_ID id;
+    const char *name;        /* golden の "hash"、tpm2_checkquote の -l / -g で使う名前 */
+    const char *yang;        /* ietf-tcg-algs の identity 名 */
+    uint16_t size;
+    const EVP_MD *(*md)(void);
+} algs[] = {
+    { TPM2_ALG_SHA1,   "sha1",   "TPM_ALG_SHA1",   TPM2_SHA1_DIGEST_SIZE,   EVP_sha1 },
+    { TPM2_ALG_SHA256, "sha256", "TPM_ALG_SHA256", TPM2_SHA256_DIGEST_SIZE, EVP_sha256 },
+    { TPM2_ALG_SHA384, "sha384", "TPM_ALG_SHA384", TPM2_SHA384_DIGEST_SIZE, EVP_sha384 },
+    { TPM2_ALG_SHA512, "sha512", "TPM_ALG_SHA512", TPM2_SHA512_DIGEST_SIZE, EVP_sha512 },
+};
+
+#define NS_SEP ' '      /* XML_ParserCreateNS の区切り。URI に空白は現れない */
+
+struct nsdecl {
+    char *prefix;           /* NULL = 既定の名前空間 */
+    char *uri;
+    struct nsdecl *next;
+};
+
+struct xnode {
+    char *ns;               /* 名前空間 URI（無ければ "" ） */
+    char *name;             /* ローカル名 */
+    char *text;             /* 文字データ（連結したもの） */
+    size_t textlen;
+    struct nsdecl *decls;
+    struct xnode *parent, *first_child, *last_child, *next;
+};
+
+struct xml_parse {
+    XML_Parser parser;
+    struct xnode *root, *cur;
+    struct nsdecl *pending;             /* 次の要素に付ける xmlns の宣言 */
+    char error[256];
+};
+
+
+enum check_id {
+    CK_SIGNATURE, CK_MAGIC_TYPE, CK_NONCE, CK_PCR_SELECT, CK_PCR_DIGEST, CK_GOLDEN, CK_CLOCK, CK_QUALIFIED_SIGNER, CK_COUNT
+};
+
+//これイラン
+static const char *check_names[CK_COUNT] = {
+    "signature", "magic_type", "nonce", "pcr_select", "pcr_digest", "golden", "clock", "qualified_signer"
+};
+//これいらん
+enum check_state { CK_PENDING, CK_OK, CK_FAIL, CK_SKIP };
+
+struct check {
+    enum check_state state;
+    char text[512];
+};
+
+/* unsigned-pcr-values の 1 つの値 */
+struct pcr_value {
+    TPM2_ALG_ID alg;
+    uint8_t index;
+    uint8_t value[sizeof(TPMU_HA)];
+    uint16_t len;
+};
+
+struct opts {
+    const char *reply, *nonce, *ak, *ak_qname, *golden, *dump;
+};
+
+/*quoteのverifyする時の構造体*/
+typedef struct rats_verify_ctx rats_verify_ctx;
+struct rats_verify_ctx {
+    struct opts opt;
+    struct check checks[CK_COUNT];
+
+    /* Verifier 側の入力 */
+    uint8_t nonce[sizeof(TPMU_HA)];
+    size_t nonce_len;
+    EVP_PKEY *ak;
+    uint8_t qname[sizeof(TPMU_NAME)];
+    size_t qname_len;
+    char *golden_cn;                    /* golden（正常時の reply.xml）の certificate-name。--golden が無ければ NULL */
+    struct pcr_value golden[MAX_PCR_VALUES];    /* golden の unsigned-pcr-values */
+    size_t ngolden;
+
+    /* 応答から取り出したもの */
+    char *certificate_name;
+    uint32_t up_time;
+    int have_up_time;
+    uint8_t *quote_data;                /* TPM2B_ATTEST（marshal されたバイト列） */
+    size_t quote_data_len;
+    uint8_t *quote_sig;                 /* TPMT_SIGNATURE（marshal されたバイト列） */
+    size_t quote_sig_len;
+    struct pcr_value values[MAX_PCR_VALUES];
+    size_t nvalues;
+
+    /* unmarshal の結果 */
+    TPM2B_ATTEST attest2b;
+    TPMS_ATTEST attest;
+    TPMT_SIGNATURE sig;
+    const struct alg *sig_alg;          /* 署名のハッシュ（pcrDigest もこれで計算される） */
+    int structures_ok;                  /* quote-data と quote-signature を unmarshal できた */
+
+    /* 検査の途中で作る値 */
+    uint8_t pcr_concat[MAX_PCR_VALUES * sizeof(TPMU_HA)];
+    size_t pcr_concat_len;
+    int values_complete;                /* selection の各 PCR の値がそろっている（検査 4 で確認） */
+    char pcr_select_str[1024];          /* "sha256:0,1,2,..." */
+};
+
+#define ck_ok(ctx, id, ...)   set_check(ctx, id, CK_OK, "ok " __VA_ARGS__)
+#define ck_fail(ctx, id, ...) set_check(ctx, id, CK_FAIL, "FAIL " __VA_ARGS__)
+#define ck_skip(ctx, id, ...) set_check(ctx, id, CK_SKIP, "not evaluated " __VA_ARGS__)
+
+
 /* ------------------------------------------------------------------------------------------------------------------
  * 共通のユーティリティ
  * ---------------------------------------------------------------------------------------------------------------- */
@@ -79,6 +194,7 @@ die(int code, const char *fmt, ...)
     exit(code);
 }
 
+//?
 static void *
 xmalloc(size_t n)
 {
@@ -90,6 +206,7 @@ xmalloc(size_t n)
     return p;
 }
 
+//?
 static void *
 xcalloc(size_t n, size_t sz)
 {
@@ -101,6 +218,7 @@ xcalloc(size_t n, size_t sz)
     return p;
 }
 
+//?
 static char *
 xstrdup(const char *s)
 {
@@ -171,6 +289,7 @@ write_file(const char *path, const void *data, size_t len, char *err, size_t err
     return 0;
 }
 
+//hexへの返還の関数
 static void
 to_hex(const uint8_t *data, size_t len, char *out)
 {
@@ -184,43 +303,8 @@ to_hex(const uint8_t *data, size_t len, char *out)
     out[2 * len] = '\0';
 }
 
-static int
-hex_val(int c)
-{
-    if (c >= '0' && c <= '9') {
-        return c - '0';
-    }
-    if (c >= 'a' && c <= 'f') {
-        return c - 'a' + 10;
-    }
-    if (c >= 'A' && c <= 'F') {
-        return c - 'A' + 10;
-    }
-    return -1;
-}
-
-/* 偶数桁の hex を復号する。成功なら書き込んだ長さ、失敗なら -1 */
-static int
-from_hex(const char *s, uint8_t *out, size_t outmax)
-{
-    size_t n = strlen(s), i;
-
-    if (n % 2 || n / 2 > outmax) {
-        return -1;
-    }
-    for (i = 0; i < n / 2; i++) {
-        int hi = hex_val(s[2 * i]), lo = hex_val(s[2 * i + 1]);
-
-        if (hi < 0 || lo < 0) {
-            return -1;
-        }
-        out[i] = (uint8_t)(hi << 4 | lo);
-    }
-    return (int)(n / 2);
-}
-
 /* RFC 4648 §4 の base64 を復号する（YANG の binary の XML 表現。RFC 7950 §9.8.2）。空白は無視し、それ以外の不正な文字と
- * 不正な padding は拒否する。成功なら書き込んだ長さ、失敗なら -1 */
+ * 不正な padding は拒否する。成功なら書き込んだ長さ、失敗なら -1 これは機能として提供されてそう */
 static int
 base64_decode(const char *s, uint8_t *out, size_t outmax)
 {
@@ -315,20 +399,6 @@ sappend(char *buf, size_t size, size_t *len, const char *fmt, ...)
     *len = (size_t)n >= size - *len ? size - 1 : *len + (size_t)n;
 }
 
-/* ハッシュアルゴリズム（TPM2_ALG_ID ↔ 名前、digest の長さ、OpenSSL の EVP_MD） */
-static const struct alg {
-    TPM2_ALG_ID id;
-    const char *name;        /* golden の "hash"、tpm2_checkquote の -l / -g で使う名前 */
-    const char *yang;        /* ietf-tcg-algs の identity 名 */
-    uint16_t size;
-    const EVP_MD *(*md)(void);
-} algs[] = {
-    { TPM2_ALG_SHA1,   "sha1",   "TPM_ALG_SHA1",   TPM2_SHA1_DIGEST_SIZE,   EVP_sha1 },
-    { TPM2_ALG_SHA256, "sha256", "TPM_ALG_SHA256", TPM2_SHA256_DIGEST_SIZE, EVP_sha256 },
-    { TPM2_ALG_SHA384, "sha384", "TPM_ALG_SHA384", TPM2_SHA384_DIGEST_SIZE, EVP_sha384 },
-    { TPM2_ALG_SHA512, "sha512", "TPM_ALG_SHA512", TPM2_SHA512_DIGEST_SIZE, EVP_sha512 },
-};
-
 static const struct alg *
 alg_by_id(TPM2_ALG_ID id)
 {
@@ -336,19 +406,6 @@ alg_by_id(TPM2_ALG_ID id)
 
     for (i = 0; i < sizeof algs / sizeof algs[0]; i++) {
         if (algs[i].id == id) {
-            return &algs[i];
-        }
-    }
-    return NULL;
-}
-
-static const struct alg *
-alg_by_name(const char *name)
-{
-    size_t i;
-
-    for (i = 0; i < sizeof algs / sizeof algs[0]; i++) {
-        if (!strcmp(algs[i].name, name)) {
             return &algs[i];
         }
     }
@@ -383,30 +440,6 @@ alg_name(TPM2_ALG_ID id, char *buf, size_t buflen)
 /* ------------------------------------------------------------------------------------------------------------------
  * XML: expat で小さな木を作る（名前空間付き）。識別子の prefix を解決するために xmlns の宣言も要素に残す
  * ---------------------------------------------------------------------------------------------------------------- */
-
-#define NS_SEP ' '      /* XML_ParserCreateNS の区切り。URI に空白は現れない */
-
-struct nsdecl {
-    char *prefix;           /* NULL = 既定の名前空間 */
-    char *uri;
-    struct nsdecl *next;
-};
-
-struct xnode {
-    char *ns;               /* 名前空間 URI（無ければ "" ） */
-    char *name;             /* ローカル名 */
-    char *text;             /* 文字データ（連結したもの） */
-    size_t textlen;
-    struct nsdecl *decls;
-    struct xnode *parent, *first_child, *last_child, *next;
-};
-
-struct xml_parse {
-    XML_Parser parser;
-    struct xnode *root, *cur;
-    struct nsdecl *pending;             /* 次の要素に付ける xmlns の宣言 */
-    char error[256];
-};
 
 static void
 xnode_free(struct xnode *n)
@@ -659,74 +692,8 @@ xml_hash_algo(const struct xnode *leaf, char *err, size_t errlen)
 /* ------------------------------------------------------------------------------------------------------------------
  * 検証の文脈と結果
  * ---------------------------------------------------------------------------------------------------------------- */
-
-enum check_id {
-    CK_SIGNATURE, CK_MAGIC_TYPE, CK_NONCE, CK_PCR_SELECT, CK_PCR_DIGEST, CK_GOLDEN, CK_CLOCK, CK_QUALIFIED_SIGNER, CK_COUNT
-};
-
-static const char *check_names[CK_COUNT] = {
-    "signature", "magic_type", "nonce", "pcr_select", "pcr_digest", "golden", "clock", "qualified_signer"
-};
-
-enum check_state { CK_PENDING, CK_OK, CK_FAIL, CK_SKIP };
-
-struct check {
-    enum check_state state;
-    char text[512];
-};
-
-/* unsigned-pcr-values の 1 つの値 */
-struct pcr_value {
-    TPM2_ALG_ID alg;
-    uint8_t index;
-    uint8_t value[sizeof(TPMU_HA)];
-    uint16_t len;
-};
-
-struct opts {
-    const char *reply, *nonce, *ak, *ak_qname, *golden, *state, *dump;
-};
-
-struct verify_ctx {
-    struct opts opt;
-    struct check checks[CK_COUNT];
-
-    /* Verifier 側の入力 */
-    uint8_t nonce[sizeof(TPMU_HA)];
-    size_t nonce_len;
-    EVP_PKEY *ak;
-    uint8_t qname[sizeof(TPMU_NAME)];
-    size_t qname_len;
-    struct json_object *golden;         /* NULL なら無し */
-    struct json_object *prev_state;     /* NULL なら初回（または --state 無し） */
-
-    /* 応答から取り出したもの */
-    char *certificate_name;
-    uint32_t up_time;
-    int have_up_time;
-    uint8_t *quote_data;                /* TPM2B_ATTEST（marshal されたバイト列） */
-    size_t quote_data_len;
-    uint8_t *quote_sig;                 /* TPMT_SIGNATURE（marshal されたバイト列） */
-    size_t quote_sig_len;
-    struct pcr_value values[MAX_PCR_VALUES];
-    size_t nvalues;
-
-    /* unmarshal の結果 */
-    TPM2B_ATTEST attest2b;
-    TPMS_ATTEST attest;
-    TPMT_SIGNATURE sig;
-    const struct alg *sig_alg;          /* 署名のハッシュ（pcrDigest もこれで計算される） */
-    int structures_ok;                  /* quote-data と quote-signature を unmarshal できた */
-
-    /* 検査の途中で作る値 */
-    uint8_t pcr_concat[MAX_PCR_VALUES * sizeof(TPMU_HA)];
-    size_t pcr_concat_len;
-    int values_complete;                /* selection の各 PCR の値がそろっている（検査 4 で確認） */
-    char pcr_select_str[1024];          /* "sha256:0,1,2,..." */
-};
-
 static void
-set_check(struct verify_ctx *ctx, enum check_id id, enum check_state state, const char *fmt, ...)
+set_check(rats_verify_ctx *ctx, enum check_id id, enum check_state state, const char *fmt, ...)
 {
     va_list ap;
 
@@ -735,10 +702,6 @@ set_check(struct verify_ctx *ctx, enum check_id id, enum check_state state, cons
     vsnprintf(ctx->checks[id].text, sizeof ctx->checks[id].text, fmt, ap);
     va_end(ap);
 }
-
-#define ck_ok(ctx, id, ...)   set_check(ctx, id, CK_OK, "ok " __VA_ARGS__)
-#define ck_fail(ctx, id, ...) set_check(ctx, id, CK_FAIL, "FAIL " __VA_ARGS__)
-#define ck_skip(ctx, id, ...) set_check(ctx, id, CK_SKIP, "not evaluated " __VA_ARGS__)
 
 /* ------------------------------------------------------------------------------------------------------------------
  * 応答の読み取り
@@ -785,35 +748,109 @@ reply_is_rpc_error(struct xnode *root, char *err, size_t errlen)
     return 1;
 }
 
-/* reply.xml から tpm20-attestation-response を取り出す。<rpc-reply> 付き、libyang の reply 形式
+/* path の reply.xml から tpm20-attestation-response を取り出す。<rpc-reply> 付き、libyang の reply 形式
  * （<tpm20-challenge-response-attestation> の下）、netopeer2-cli の --out（応答の要素だけ）のどれでもよい。
- * 応答の形が悪いときは err に理由を書いて -1 を返す（検証は FAIL になる）。入力の誤りは終了する */
-static int
-load_reply(struct verify_ctx *ctx, struct xnode **root_out, char *err, size_t errlen)
+ * 木は *root_out に返す（呼び出し側で xnode_free する）。<rpc-error> なら err にその内容を書いて NULL を返す。
+ * XML として読めない、応答が無い、2 つ以上ある、のどれかなら入力の誤りとして終了する */
+static struct xnode *
+load_response(const char *path, struct xnode **root_out, char *err, size_t errlen)
 {
     size_t len;
-    uint8_t *data = read_file(ctx->opt.reply, &len);
-    struct xnode *root, *resp, *upv;
-    char *s;
+    uint8_t *data = read_file(path, &len);
+    struct xnode *root, *resp;
 
     root = xml_parse(data, len, err, errlen);
     free(data);
     if (!root) {
-        die(EXIT_USAGE, "%s: XML parse error: %s", ctx->opt.reply, err);
+        die(EXIT_USAGE, "%s: XML parse error: %s", path, err);
     }
     *root_out = root;
 
     if (reply_is_rpc_error(root, err, errlen)) {
-        return -1;
+        return NULL;
     }
     resp = xml_find(root, NS_TPM, "tpm20-attestation-response");
     if (!resp) {
-        die(EXIT_USAGE, "%s: no tpm20-attestation-response element (namespace %s)", ctx->opt.reply, NS_TPM);
+        die(EXIT_USAGE, "%s: no tpm20-attestation-response element (namespace %s)", path, NS_TPM);
     }
     if (xml_next(resp, NS_TPM, "tpm20-attestation-response")) {
-        die(EXIT_USAGE, "%s: more than one tpm20-attestation-response (feature mtpm is not supported)", ctx->opt.reply);
+        die(EXIT_USAGE, "%s: more than one tpm20-attestation-response (feature mtpm is not supported)", path);
     }
+    return resp;
+}
 
+/* unsigned-pcr-values（bank ごと）→ pcr-values（PCR ごと）を values[]（MAX_PCR_VALUES 個まで）に読み、個数を *n に返す。
+ * 形が悪いときは err に理由を書いて -1 を返す。応答と golden の両方に使う */
+static int
+read_pcr_values(const struct xnode *resp, struct pcr_value *values, size_t *n, char *err, size_t errlen)
+{
+    struct xnode *upv;
+
+    *n = 0;
+    for (upv = xml_child(resp, NS_TPM, "unsigned-pcr-values"); upv; upv = xml_next(upv, NS_TPM, "unsigned-pcr-values")) {
+        struct xnode *algo = xml_child(upv, NS_TPM, "tpm20-hash-algo"), *pv;
+        const struct alg *a;
+
+        if (!algo) {
+            snprintf(err, errlen, "unsigned-pcr-values without tpm20-hash-algo");
+            return -1;
+        }
+        a = xml_hash_algo(algo, err, errlen);
+        if (!a) {
+            return -1;
+        }
+        for (pv = xml_child(upv, NS_TPM, "pcr-values"); pv; pv = xml_next(pv, NS_TPM, "pcr-values")) {
+            struct pcr_value *v;
+            char *idx = xml_child_text(pv, "pcr-index"), *end;
+            unsigned long i;
+            struct xnode *val = xml_child(pv, NS_TPM, "pcr-value");
+            int len;
+
+            if (!idx) {
+                snprintf(err, errlen, "pcr-values without pcr-index");
+                return -1;
+            }
+            i = strtoul(idx, &end, 10);
+            if (!*idx || *end || i >= TPM2_MAX_PCRS) {
+                snprintf(err, errlen, "pcr-index \"%s\" is not 0..%d", idx, TPM2_MAX_PCRS - 1);
+                free(idx);
+                return -1;
+            }
+            free(idx);
+            if (!val) {
+                snprintf(err, errlen, "PCR %lu (%s): pcr-value is missing", i, a->name);
+                return -1;
+            }
+            if (*n >= MAX_PCR_VALUES) {
+                snprintf(err, errlen, "too many pcr-values");
+                return -1;
+            }
+            v = &values[*n];
+            v->alg = a->id;
+            v->index = (uint8_t)i;
+            len = base64_decode(val->text ? val->text : "", v->value, sizeof v->value);
+            if (len < 0) {
+                snprintf(err, errlen, "PCR %lu (%s): pcr-value is not valid base64 or longer than %zu bytes", i, a->name,
+                         sizeof v->value);
+                return -1;
+            }
+            v->len = (uint16_t)len;
+            (*n)++;
+        }
+    }
+    return 0;
+}
+
+/* 応答（--reply）を読む。形が悪いときは err に理由を書いて -1 を返す（検証は FAIL になる）。入力の誤りは終了する */
+static int
+load_reply(rats_verify_ctx *ctx, struct xnode **root_out, char *err, size_t errlen)
+{
+    struct xnode *resp = load_response(ctx->opt.reply, root_out, err, errlen);
+    char *s;
+
+    if (!resp) {
+        return -1;
+    }
     ctx->certificate_name = xml_child_text(resp, "certificate-name");
     if (!ctx->certificate_name) {
         snprintf(err, errlen, "certificate-name is missing");
@@ -838,66 +875,13 @@ load_reply(struct verify_ctx *ctx, struct xnode **root_out, char *err, size_t er
     if (!ctx->quote_sig) {
         return -1;
     }
-
-    /* unsigned-pcr-values（bank ごと）→ pcr-values（PCR ごと） */
-    for (upv = xml_child(resp, NS_TPM, "unsigned-pcr-values"); upv; upv = xml_next(upv, NS_TPM, "unsigned-pcr-values")) {
-        struct xnode *algo = xml_child(upv, NS_TPM, "tpm20-hash-algo"), *pv;
-        const struct alg *a;
-
-        if (!algo) {
-            snprintf(err, errlen, "unsigned-pcr-values without tpm20-hash-algo");
-            return -1;
-        }
-        a = xml_hash_algo(algo, err, errlen);
-        if (!a) {
-            return -1;
-        }
-        for (pv = xml_child(upv, NS_TPM, "pcr-values"); pv; pv = xml_next(pv, NS_TPM, "pcr-values")) {
-            struct pcr_value *v;
-            char *idx = xml_child_text(pv, "pcr-index"), *end;
-            unsigned long i;
-            struct xnode *val = xml_child(pv, NS_TPM, "pcr-value");
-            int n;
-
-            if (!idx) {
-                snprintf(err, errlen, "pcr-values without pcr-index");
-                return -1;
-            }
-            i = strtoul(idx, &end, 10);
-            if (!*idx || *end || i >= TPM2_MAX_PCRS) {
-                snprintf(err, errlen, "pcr-index \"%s\" is not 0..%d", idx, TPM2_MAX_PCRS - 1);
-                free(idx);
-                return -1;
-            }
-            free(idx);
-            if (!val) {
-                snprintf(err, errlen, "PCR %lu (%s): pcr-value is missing", i, a->name);
-                return -1;
-            }
-            if (ctx->nvalues >= MAX_PCR_VALUES) {
-                snprintf(err, errlen, "too many pcr-values");
-                return -1;
-            }
-            v = &ctx->values[ctx->nvalues];
-            v->alg = a->id;
-            v->index = (uint8_t)i;
-            n = base64_decode(val->text ? val->text : "", v->value, sizeof v->value);
-            if (n < 0) {
-                snprintf(err, errlen, "PCR %lu (%s): pcr-value is not valid base64 or longer than %zu bytes", i, a->name,
-                         sizeof v->value);
-                return -1;
-            }
-            v->len = (uint16_t)n;
-            ctx->nvalues++;
-        }
-    }
-    return 0;
+    return read_pcr_values(resp, ctx->values, &ctx->nvalues, err, errlen);
 }
 
 /* quote-data → TPM2B_ATTEST → TPMS_ATTEST、quote-signature → TPMT_SIGNATURE（tpm2_checkquote の
  * files_tpm2b_attest_to_tpms_attest / tpm2_convert_sig_load_plain と同じ unmarshal）。余りのバイトは拒否する */
 static int
-unmarshal_structures(struct verify_ctx *ctx, char *err, size_t errlen)
+unmarshal_structures(rats_verify_ctx *ctx, char *err, size_t errlen)
 {
     size_t off = 0;
     TSS2_RC rc;
@@ -955,13 +939,13 @@ unmarshal_structures(struct verify_ctx *ctx, char *err, size_t errlen)
 }
 
 /* ------------------------------------------------------------------------------------------------------------------
- * 検査 1〜8
+ * 検査 1〜8 check_ prefixの関数の引数はrats_verify_ctx *ctxで 戻り値はstatic voidになる
  * ---------------------------------------------------------------------------------------------------------------- */
 
 /* 1 署名。tpm2_checkquote の verify() と同じく、TPMS_ATTEST のハッシュに対して EVP_PKEY_verify を行う。
  * padding は推測せず、TPMT_SIGNATURE の sigAlg に従う */
 static void
-check_signature(struct verify_ctx *ctx)
+check_signature(rats_verify_ctx *ctx)
 {
     const EVP_MD *md = ctx->sig_alg->md();
     uint8_t dgst[EVP_MAX_MD_SIZE];
@@ -1053,7 +1037,7 @@ out:
 
 /* 2 magic と type */
 static void
-check_magic_type(struct verify_ctx *ctx)
+check_magic_type(rats_verify_ctx *ctx)
 {
     if (ctx->attest.magic != TPM2_GENERATED_VALUE) {
         ck_fail(ctx, CK_MAGIC_TYPE, "(magic 0x%08" PRIx32 " != TPM_GENERATED_VALUE 0x%08" PRIx32 ")", ctx->attest.magic,
@@ -1067,7 +1051,7 @@ check_magic_type(struct verify_ctx *ctx)
 
 /* 3 nonce（extraData） */
 static void
-check_nonce(struct verify_ctx *ctx)
+check_nonce(rats_verify_ctx *ctx)
 {
     const TPM2B_DATA *x = &ctx->attest.extraData;
 
@@ -1088,52 +1072,39 @@ pcr_selected(const TPMS_PCR_SELECTION *s, unsigned i)
     return i / 8 < s->sizeofSelect && (s->pcrSelect[i / 8] & (1u << (i % 8)));
 }
 
+/* values[]（n 個）から bank alg の PCR index を探す。無ければ NULL */
 static const struct pcr_value *
-find_value(const struct verify_ctx *ctx, TPM2_ALG_ID alg, unsigned index)
+find_value(const struct pcr_value *values, size_t n, TPM2_ALG_ID alg, unsigned index)
 {
     size_t k;
 
-    for (k = 0; k < ctx->nvalues; k++) {
-        if (ctx->values[k].alg == alg && ctx->values[k].index == index) {
-            return &ctx->values[k];
+    for (k = 0; k < n; k++) {
+        if (values[k].alg == alg && values[k].index == index) {
+            return &values[k];
         }
     }
     return NULL;
 }
 
-/* golden の "pcrs" から PCR index の値（hex 文字列）を返す。無ければ NULL */
-static const char *
-golden_pcr(const struct verify_ctx *ctx, unsigned index)
+/* quote の pcrSelect が bank alg の PCR index を選んでいるか */
+static int
+is_quoted(const TPML_PCR_SELECTION *sel, TPM2_ALG_ID alg, unsigned index)
 {
-    struct json_object *pcrs, *v;
-    char key[8];
+    uint32_t b;
 
-    if (!ctx->golden || !json_object_object_get_ex(ctx->golden, "pcrs", &pcrs)) {
-        return NULL;
+    for (b = 0; b < sel->count && b < TPM2_NUM_PCR_BANKS; b++) {
+        if (sel->pcrSelections[b].hash == alg && pcr_selected(&sel->pcrSelections[b], index)) {
+            return 1;
+        }
     }
-    snprintf(key, sizeof key, "%u", index);
-    if (!json_object_object_get_ex(pcrs, key, &v) || !json_object_is_type(v, json_type_string)) {
-        return NULL;
-    }
-    return json_object_get_string(v);
-}
-
-static const struct alg *
-golden_alg(const struct verify_ctx *ctx)
-{
-    struct json_object *h;
-
-    if (!ctx->golden || !json_object_object_get_ex(ctx->golden, "hash", &h)) {
-        return NULL;
-    }
-    return alg_by_name(json_object_get_string(h));
+    return 0;
 }
 
 /* 4 pcrSelect。challenge.xml は入力にしないので、quote の selection を unsigned-pcr-values と golden の要求と照合する。
  * あわせて、検査 5 のための連結バイト列（selection の順: bank の順、各 bank の中は PCR 番号の昇順）と、
  * tpm2_checkquote の -l に渡す文字列を作る */
 static void
-check_pcr_select(struct verify_ctx *ctx)
+check_pcr_select(rats_verify_ctx *ctx)
 {
     const TPML_PCR_SELECTION *sel = &ctx->attest.attested.quote.pcrSelect;
     char problems[400] = "", namebuf[16];
@@ -1175,7 +1146,7 @@ check_pcr_select(struct verify_ctx *ctx)
             nsel++;
             sappend(ctx->pcr_select_str, sizeof ctx->pcr_select_str, &pos, "%s%u", first ? "" : ",", i);
             first = 0;
-            v = find_value(ctx, s->hash, i);
+            v = find_value(ctx->values, ctx->nvalues, s->hash, i);
             if (!v) {
                 PROBLEM("PCR %u (%s) selected but missing in unsigned-pcr-values", i, alg_name(s->hash, namebuf, sizeof namebuf));
                 ctx->values_complete = 0;
@@ -1195,15 +1166,9 @@ check_pcr_select(struct verify_ctx *ctx)
     /* unsigned-pcr-values の側に余計な PCR や重複が無いこと */
     for (k = 0; k < ctx->nvalues; k++) {
         const struct pcr_value *v = &ctx->values[k];
-        int in_sel = 0;
         size_t m;
 
-        for (b = 0; b < sel->count; b++) {
-            if (sel->pcrSelections[b].hash == v->alg && pcr_selected(&sel->pcrSelections[b], v->index)) {
-                in_sel = 1;
-            }
-        }
-        if (!in_sel) {
+        if (!is_quoted(sel, v->alg, v->index)) {
             PROBLEM("unsigned-pcr-values has PCR %u (%s) that is not in pcrSelect", v->index, alg_name(v->alg, namebuf, sizeof namebuf));
         }
         for (m = 0; m < k; m++) {
@@ -1215,31 +1180,12 @@ check_pcr_select(struct verify_ctx *ctx)
         }
     }
 
-    /* golden が要求する bank と PCR がすべて quote に含まれていること（Verifier の期待する selection） */
-    if (ctx->golden) {
-        const struct alg *ga = golden_alg(ctx);
-        const TPMS_PCR_SELECTION *gs = NULL;
-        struct json_object *pcrs;
+    /* golden の PCR（bank と番号の組）がすべて quote に含まれていること（Verifier の期待する selection） */
+    for (k = 0; k < ctx->ngolden; k++) {
+        const struct pcr_value *g = &ctx->golden[k];
 
-        for (b = 0; ga && b < sel->count; b++) {
-            if (sel->pcrSelections[b].hash == ga->id) {
-                gs = &sel->pcrSelections[b];
-            }
-        }
-        if (!gs) {
-            PROBLEM("golden bank %s is not in pcrSelect", ga ? ga->name : "?");
-        } else if (json_object_object_get_ex(ctx->golden, "pcrs", &pcrs)) {
-            json_object_object_foreach(pcrs, key, val) {
-                char *end;
-                unsigned long gi = strtoul(key, &end, 10);
-
-                (void)val;
-                if (!*key || *end || gi >= TPM2_MAX_PCRS) {
-                    PROBLEM("golden has an invalid PCR key \"%s\"", key);
-                } else if (!pcr_selected(gs, (unsigned)gi)) {
-                    PROBLEM("golden expects PCR %lu (%s) but it is not quoted", gi, ga->name);
-                }
-            }
+        if (!is_quoted(sel, g->alg, g->index)) {
+            PROBLEM("golden expects PCR %u (%s) but it is not quoted", g->index, alg_name(g->alg, namebuf, sizeof namebuf));
         }
     }
 
@@ -1247,7 +1193,7 @@ check_pcr_select(struct verify_ctx *ctx)
         ck_fail(ctx, CK_PCR_SELECT, "(%s)", problems);
     } else {
         ck_ok(ctx, CK_PCR_SELECT, "(%s, %u PCRs, all present in unsigned-pcr-values%s)", ctx->pcr_select_str, nsel,
-              ctx->golden ? ", covers golden" : "");
+              ctx->opt.golden ? ", covers golden" : "");
     }
 #undef PROBLEM
 }
@@ -1255,7 +1201,7 @@ check_pcr_select(struct verify_ctx *ctx)
 /* 5 pcrDigest = H(selection の順に連結した PCR 値)。H は署名のハッシュ（TPM2_Quote は AK の scheme のハッシュで pcrDigest を作る。
  * tpm2_checkquote も同じ halg で tpm2_openssl_hash_pcr_banks を呼ぶ） */
 static void
-check_pcr_digest(struct verify_ctx *ctx)
+check_pcr_digest(rats_verify_ctx *ctx)
 {
     const TPM2B_DIGEST *d = &ctx->attest.attested.quote.pcrDigest;
     uint8_t calc[EVP_MAX_MD_SIZE];
@@ -1282,17 +1228,15 @@ check_pcr_digest(struct verify_ctx *ctx)
 
 /* 6 Reference Value（golden）。検査 5 が通った値だけを比べる。golden に無い PCR は「未評価」として報告する */
 static void
-check_golden(struct verify_ctx *ctx)
+check_golden(rats_verify_ctx *ctx)
 {
-    const struct alg *ga;
     const TPML_PCR_SELECTION *sel = &ctx->attest.attested.quote.pcrSelect;
-    struct json_object *cn;
-    char mism[256] = "", uneval[256] = "";
+    char mism[256] = "", uneval[256] = "", namebuf[16];
     size_t ml = 0, ul = 0;
     unsigned compared = 0, i;
     uint32_t b;
 
-    if (!ctx->golden) {
+    if (!ctx->opt.golden) {
         ck_skip(ctx, CK_GOLDEN, "(no --golden: reference values are required for PASS)");
         return;
     }
@@ -1300,44 +1244,30 @@ check_golden(struct verify_ctx *ctx)
         ck_skip(ctx, CK_GOLDEN, "(pcr_digest did not pass; unsigned-pcr-values are not trusted)");
         return;
     }
-    ga = golden_alg(ctx);
-    if (!ga) {
-        ck_fail(ctx, CK_GOLDEN, "(golden \"hash\" is missing or unsupported)");
-        return;
-    }
-    if (json_object_object_get_ex(ctx->golden, "certificate-name", &cn) &&
-        strcmp(json_object_get_string(cn), ctx->certificate_name)) {
-        ck_fail(ctx, CK_GOLDEN, "(golden is for certificate-name \"%s\", reply has \"%s\")", json_object_get_string(cn),
+    if (strcmp(ctx->golden_cn, ctx->certificate_name)) {
+        ck_fail(ctx, CK_GOLDEN, "(golden is for certificate-name \"%s\", reply has \"%s\")", ctx->golden_cn,
                 ctx->certificate_name);
         return;
     }
     for (b = 0; b < sel->count; b++) {
         const TPMS_PCR_SELECTION *s = &sel->pcrSelections[b];
+        const char *bank = alg_name(s->hash, namebuf, sizeof namebuf);
 
-        if (s->hash != ga->id) {
-            continue;
-        }
         for (i = 0; i < 8u * s->sizeofSelect; i++) {
-            const char *g;
-            const struct pcr_value *v;
-            uint8_t gbin[sizeof(TPMU_HA)];
-            int glen;
+            const struct pcr_value *g, *v;
 
             if (!pcr_selected(s, i)) {
                 continue;
             }
-            g = golden_pcr(ctx, i);
-            v = find_value(ctx, ga->id, i);
+            g = find_value(ctx->golden, ctx->ngolden, s->hash, i);
             if (!g) {
-                sappend(uneval, sizeof uneval, &ul, "%s%u", ul ? "," : "", i);
+                sappend(uneval, sizeof uneval, &ul, "%s%s:%u", ul ? "," : "", bank, i);
                 continue;
             }
-            glen = from_hex(g, gbin, sizeof gbin);
+            v = find_value(ctx->values, ctx->nvalues, s->hash, i);
             compared++;
-            if (glen != (int)ga->size) {
-                sappend(mism, sizeof mism, &ml, "%sPCR %u (golden value is not %u-byte hex)", ml ? ", " : "", i, ga->size);
-            } else if (!v || v->len != glen || memcmp(v->value, gbin, (size_t)glen)) {
-                sappend(mism, sizeof mism, &ml, "%sPCR %u", ml ? ", " : "", i);
+            if (!v || v->len != g->len || memcmp(v->value, g->value, g->len)) {
+                sappend(mism, sizeof mism, &ml, "%sPCR %u (%s)", ml ? ", " : "", i, bank);
             }
         }
     }
@@ -1346,64 +1276,27 @@ check_golden(struct verify_ctx *ctx)
     } else if (!compared) {
         ck_skip(ctx, CK_GOLDEN, "(%s has none of the quoted PCRs; not evaluated: %s)", ctx->opt.golden, uneval);
     } else {
-        ck_ok(ctx, CK_GOLDEN, "(%u PCRs (%s) match %s%s%s)", compared, ga->name, ctx->opt.golden,
-              ul ? "; not evaluated: " : "", uneval);
+        ck_ok(ctx, CK_GOLDEN, "(%u PCRs match %s%s%s)", compared, ctx->opt.golden, ul ? "; not evaluated: " : "", uneval);
     }
 }
 
-/* 7 clockInfo。safe == 1 と、前回の state からの巻き戻しの検出 */
+/* 7 clockInfo。safe == 1 を確かめ、clock、resetCount、restartCount は記録のために結果に入れる */
 static void
-check_clock(struct verify_ctx *ctx)
+check_clock(rats_verify_ctx *ctx)
 {
     const TPMS_CLOCK_INFO *c = &ctx->attest.clockInfo;
-    struct json_object *j;
-    uint64_t pclock;
-    uint32_t preset, prestart;
 
     if (c->safe != 1) {
         ck_fail(ctx, CK_CLOCK, "(safe = %u: clock may have been rolled back inside the TPM)", c->safe);
-        return;
-    }
-    if (!ctx->opt.state) {
-        ck_ok(ctx, CK_CLOCK, "(safe=1; no --state, rollback against a previous quote not checked)");
-        return;
-    }
-    if (!ctx->prev_state) {
-        ck_ok(ctx, CK_CLOCK, "(safe=1; first run, %s will be created)", ctx->opt.state);
-        return;
-    }
-    if (!json_object_object_get_ex(ctx->prev_state, "clock", &j) || !json_object_is_type(j, json_type_int)) {
-        die(EXIT_USAGE, "%s: \"clock\" is missing", ctx->opt.state);
-    }
-    pclock = (uint64_t)json_object_get_int64(j);
-    if (!json_object_object_get_ex(ctx->prev_state, "resetCount", &j) || !json_object_is_type(j, json_type_int)) {
-        die(EXIT_USAGE, "%s: \"resetCount\" is missing", ctx->opt.state);
-    }
-    preset = (uint32_t)json_object_get_int64(j);
-    if (!json_object_object_get_ex(ctx->prev_state, "restartCount", &j) || !json_object_is_type(j, json_type_int)) {
-        die(EXIT_USAGE, "%s: \"restartCount\" is missing", ctx->opt.state);
-    }
-    prestart = (uint32_t)json_object_get_int64(j);
-
-    if (c->resetCount < preset) {
-        ck_fail(ctx, CK_CLOCK, "(resetCount %" PRIu32 " < previous %" PRIu32 ": TPM state rolled back or replaced)",
-                c->resetCount, preset);
-    } else if (c->resetCount > preset) {
-        ck_ok(ctx, CK_CLOCK, "(reboot detected: resetCount %" PRIu32 " -> %" PRIu32 ")", preset, c->resetCount);
-    } else if (c->clock < pclock) {
-        ck_fail(ctx, CK_CLOCK, "(clock %" PRIu64 " < previous %" PRIu64 " with the same resetCount: rollback)", c->clock, pclock);
-    } else if (c->restartCount < prestart) {
-        ck_fail(ctx, CK_CLOCK, "(restartCount %" PRIu32 " < previous %" PRIu32 " with the same resetCount: rollback)",
-                c->restartCount, prestart);
     } else {
-        ck_ok(ctx, CK_CLOCK, "(safe=1; clock advanced %" PRIu64 " ms since previous quote, resetCount %" PRIu32 ")",
-              c->clock - pclock, c->resetCount);
+        ck_ok(ctx, CK_CLOCK, "(safe=1, clock %" PRIu64 " ms, resetCount %" PRIu32 ", restartCount %" PRIu32 ")",
+              c->clock, c->resetCount, c->restartCount);
     }
 }
 
 /* 8 qualifiedSigner */
 static void
-check_qualified_signer(struct verify_ctx *ctx)
+check_qualified_signer(rats_verify_ctx *ctx)
 {
     const TPM2B_NAME *q = &ctx->attest.qualifiedSigner;
     char got[2 * sizeof(TPMU_NAME) + 1];
@@ -1421,30 +1314,16 @@ check_qualified_signer(struct verify_ctx *ctx)
 }
 
 /* ------------------------------------------------------------------------------------------------------------------
- * Verifier 側の入力（nonce、AK、qualified name、golden、前回の state）
+ * Verifier 側の入力（nonce、AK、qualified name、golden）
  * ---------------------------------------------------------------------------------------------------------------- */
 
-static struct json_object *
-load_json(const char *path, const char *what)
-{
-    struct json_object *j = json_object_from_file(path);
-
-    if (!j) {
-        die(EXIT_USAGE, "%s %s: %s", what, path, json_util_get_last_err());
-    }
-    if (!json_object_is_type(j, json_type_object)) {
-        die(EXIT_USAGE, "%s %s: not a JSON object", what, path);
-    }
-    return j;
-}
-
 static void
-load_inputs(struct verify_ctx *ctx)
+load_inputs(rats_verify_ctx *ctx)
 {
     size_t len;
     uint8_t *buf;
     BIO *bio;
-    struct json_object *pcrs;
+    char err[512];
 
     /* nonce: TPM2B_DATA に入る長さ（1〜64 バイト） */
     buf = read_file(ctx->opt.nonce, &len);
@@ -1477,29 +1356,33 @@ load_inputs(struct verify_ctx *ctx)
         free(buf);
     }
 
-    /* golden（05 §2.5）: {"certificate-name", "hash", "captured", "note", "pcrs": {"0": "<hex>", ...}} */
+    /* golden（05 §2.5）: 既知の正常状態で取った reply.xml。certificate-name と unsigned-pcr-values だけを読む */
     if (ctx->opt.golden) {
-        ctx->golden = load_json(ctx->opt.golden, "golden");
-        if (!golden_alg(ctx)) {
-            die(EXIT_USAGE, "%s: \"hash\" must be one of sha1, sha256, sha384, sha512", ctx->opt.golden);
-        }
-        if (!json_object_object_get_ex(ctx->golden, "pcrs", &pcrs) || !json_object_is_type(pcrs, json_type_object)) {
-            die(EXIT_USAGE, "%s: \"pcrs\" object is missing", ctx->opt.golden);
-        }
-    }
+        struct xnode *groot = NULL, *gresp = load_response(ctx->opt.golden, &groot, err, sizeof err);
 
-    /* 前回の state。無ければ初回 */
-    if (ctx->opt.state && access(ctx->opt.state, F_OK) == 0) {
-        ctx->prev_state = load_json(ctx->opt.state, "state");
+        if (!gresp) {
+            die(EXIT_USAGE, "%s: %s", ctx->opt.golden, err);
+        }
+        ctx->golden_cn = xml_child_text(gresp, "certificate-name");
+        if (!ctx->golden_cn) {
+            die(EXIT_USAGE, "%s: certificate-name is missing", ctx->opt.golden);
+        }
+        if (read_pcr_values(gresp, ctx->golden, &ctx->ngolden, err, sizeof err)) {
+            die(EXIT_USAGE, "%s: %s", ctx->opt.golden, err);
+        }
+        if (!ctx->ngolden) {
+            die(EXIT_USAGE, "%s: no unsigned-pcr-values", ctx->opt.golden);
+        }
+        xnode_free(groot);
     }
 }
 
 /* ------------------------------------------------------------------------------------------------------------------
- * 出力: 結果の JSON、--dump、state の更新
+ * 出力: 結果のテキストと --dump
  * ---------------------------------------------------------------------------------------------------------------- */
 
 static const char *
-result_of(const struct verify_ctx *ctx)
+result_of(const rats_verify_ctx *ctx)
 {
     int i, skipped = 0;
 
@@ -1515,12 +1398,12 @@ result_of(const struct verify_ctx *ctx)
     return skipped ? "INCOMPLETE" : "PASS";
 }
 
-/* tpm2_checkquote 用に quote.msg（TPMS_ATTEST）、quote.sig（TPMT_SIGNATURE）、pcrs.bin（連結した PCR 値）を書く（05 §5.3） */
-static struct json_object *
-write_dump(struct verify_ctx *ctx)
+/* tpm2_checkquote 用に quote.msg（TPMS_ATTEST）、quote.sig（TPMT_SIGNATURE）、pcrs.bin（連結した PCR 値）を書き、
+ * そのまま実行できる tpm2_checkquote のコマンドを cmd に入れる（05 §5.3） */
+static void
+write_dump(rats_verify_ctx *ctx, char *cmd, size_t cmdlen)
 {
-    struct json_object *d = json_object_new_object();
-    char path[4096], err[512], nonce_hex[2 * sizeof(TPMU_HA) + 1], cmd[8192];
+    char path[4096], err[512], nonce_hex[2 * sizeof(TPMU_HA) + 1];
     const struct {
         const char *name;
         const void *data;
@@ -1540,120 +1423,47 @@ write_dump(struct verify_ctx *ctx)
         if (write_file(path, files[i].data, files[i].len, err, sizeof err)) {
             die(EXIT_USAGE, "--dump: %s", err);
         }
-        json_object_object_add(d, files[i].name, json_object_new_string(path));
     }
     to_hex(ctx->nonce, ctx->nonce_len, nonce_hex);
-    snprintf(cmd, sizeof cmd, "tpm2_checkquote -u %s -g %s -m %s/quote.msg -s %s/quote.sig -q %s -l %s -f %s/pcrs.bin",
+    snprintf(cmd, cmdlen, "tpm2_checkquote -u %s -g %s -m %s/quote.msg -s %s/quote.sig -q %s -l %s -f %s/pcrs.bin",
              ctx->opt.ak, ctx->sig_alg->name, ctx->opt.dump, ctx->opt.dump, nonce_hex, ctx->pcr_select_str, ctx->opt.dump);
-    json_object_object_add(d, "tpm2_checkquote", json_object_new_string(cmd));
-    return d;
 }
 
-static struct json_object *
-clock_json(const TPMS_CLOCK_INFO *c)
+/* 結果を標準出力に出す（05 §5.2）: 検査ごとに 1 行、unsigned-pcr-values（selection の bank の順）、
+ * --dump のときは tpm2_checkquote のコマンド、最後に result。cmd は NULL でよい */
+static void
+print_result(const rats_verify_ctx *ctx, const char *result, const char *cmd)
 {
-    struct json_object *j = json_object_new_object();
-
-    json_object_object_add(j, "clock", json_object_new_int64((int64_t)c->clock));
-    json_object_object_add(j, "resetCount", json_object_new_int64(c->resetCount));
-    json_object_object_add(j, "restartCount", json_object_new_int64(c->restartCount));
-    json_object_object_add(j, "safe", json_object_new_int64(c->safe));
-    return j;
-}
-
-/* 結果の JSON（05 §5.2 の形に、記録用の値を足したもの） */
-static struct json_object *
-result_json(struct verify_ctx *ctx, const char *result)
-{
-    struct json_object *r = json_object_new_object(), *checks = json_object_new_object(), *pcrs, *bank;
-    char hex[2 * sizeof(TPMU_NAME) + 1], fw[32], namebuf[16];
-    const TPML_PCR_SELECTION *sel;
-    int i;
+    const TPML_PCR_SELECTION *sel = &ctx->attest.attested.quote.pcrSelect;
+    char hex[2 * sizeof(TPMU_HA) + 1], namebuf[16];
     uint32_t b;
+    size_t k;
+    int i;
 
-    json_object_object_add(r, "result", json_object_new_string(result));
-    json_object_object_add(r, "certificate-name",
-                           ctx->certificate_name ? json_object_new_string(ctx->certificate_name) : NULL);
     for (i = 0; i < CK_COUNT; i++) {
-        json_object_object_add(checks, check_names[i], json_object_new_string(ctx->checks[i].text));
+        printf("%-16s %s\n", check_names[i], ctx->checks[i].text);
     }
-    json_object_object_add(r, "checks", checks);
-    if (!ctx->structures_ok) {
-        return r;
-    }
-
-    json_object_object_add(r, "clock", clock_json(&ctx->attest.clockInfo));
-    json_object_object_add(r, "up_time", ctx->have_up_time ? json_object_new_int64(ctx->up_time) : NULL);
-    snprintf(fw, sizeof fw, "0x%016" PRIx64, ctx->attest.firmwareVersion);
-    json_object_object_add(r, "firmware_version", json_object_new_string(fw));
-    to_hex(ctx->attest.qualifiedSigner.name, ctx->attest.qualifiedSigner.size, hex);
-    json_object_object_add(r, "qualified_signer", json_object_new_string(hex));
-    json_object_object_add(r, "pcr_select", json_object_new_string(ctx->pcr_select_str));
-    to_hex(ctx->attest.attested.quote.pcrDigest.buffer, ctx->attest.attested.quote.pcrDigest.size, hex);
-    json_object_object_add(r, "pcr_digest", json_object_new_string(hex));
-
-    /* unsigned-pcr-values を bank → index の順で hex に */
-    pcrs = json_object_new_object();
-    sel = &ctx->attest.attested.quote.pcrSelect;
-    for (b = 0; b < sel->count && b < TPM2_NUM_PCR_BANKS; b++) {
-        size_t k;
-
-        bank = json_object_new_object();
+    for (b = 0; ctx->structures_ok && b < sel->count && b < TPM2_NUM_PCR_BANKS; b++) {
         for (k = 0; k < ctx->nvalues; k++) {
-            char key[8];
+            const struct pcr_value *v = &ctx->values[k];
 
-            if (ctx->values[k].alg != sel->pcrSelections[b].hash) {
+            if (v->alg != sel->pcrSelections[b].hash) {
                 continue;
             }
-            snprintf(key, sizeof key, "%u", ctx->values[k].index);
-            to_hex(ctx->values[k].value, ctx->values[k].len, hex);
-            json_object_object_add(bank, key, json_object_new_string(hex));
+            to_hex(v->value, v->len, hex);
+            printf("pcr %s %u %s\n", alg_name(v->alg, namebuf, sizeof namebuf), v->index, hex);
         }
-        json_object_object_add(pcrs, alg_name(sel->pcrSelections[b].hash, namebuf, sizeof namebuf), bank);
     }
-    json_object_object_add(r, "pcrs", pcrs);
-    return r;
-}
-
-/* state を更新する（検査 1〜3、7、8 が通った quote の clockInfo だけを記録する） */
-static void
-update_state(struct verify_ctx *ctx, const char *result)
-{
-    struct json_object *s = json_object_new_object();
-    char hex[2 * sizeof(TPMU_NAME) + 1], fw[32], ts[32], err[512];
-    time_t now = time(NULL);
-    struct tm tm;
-    const char *text;
-    const TPMS_CLOCK_INFO *c = &ctx->attest.clockInfo;
-
-    gmtime_r(&now, &tm);
-    strftime(ts, sizeof ts, "%Y-%m-%dT%H:%M:%SZ", &tm);
-    json_object_object_add(s, "certificate-name", json_object_new_string(ctx->certificate_name));
-    to_hex(ctx->attest.qualifiedSigner.name, ctx->attest.qualifiedSigner.size, hex);
-    json_object_object_add(s, "qualified_signer", json_object_new_string(hex));
-    json_object_object_add(s, "clock", json_object_new_int64((int64_t)c->clock));
-    json_object_object_add(s, "resetCount", json_object_new_int64(c->resetCount));
-    json_object_object_add(s, "restartCount", json_object_new_int64(c->restartCount));
-    json_object_object_add(s, "safe", json_object_new_int64(c->safe));
-    snprintf(fw, sizeof fw, "0x%016" PRIx64, ctx->attest.firmwareVersion);
-    json_object_object_add(s, "firmware_version", json_object_new_string(fw));
-    json_object_object_add(s, "up_time", ctx->have_up_time ? json_object_new_int64(ctx->up_time) : NULL);
-    json_object_object_add(s, "updated", json_object_new_string(ts));
-    json_object_object_add(s, "result", json_object_new_string(result));
-
-    text = json_object_to_json_string_ext(s, JSON_C_TO_STRING_PRETTY | JSON_C_TO_STRING_NOSLASHESCAPE);
-    if (write_file(ctx->opt.state, text, strlen(text), err, sizeof err)) {
-        json_object_put(s);
-        die(EXIT_USAGE, "--state: %s", err);
+    if (cmd) {
+        puts(cmd);
     }
-    json_object_put(s);
+    printf("result %s\n", result);
 }
 
 /* 応答の形が悪く、構造体を読めなかったとき: 読めなかった理由を各検査に書き、FAIL で終える */
 static int
-finish_malformed(struct verify_ctx *ctx, const char *reason)
+finish_malformed(rats_verify_ctx *ctx, const char *reason)
 {
-    struct json_object *r;
     int i;
 
     for (i = 0; i < CK_COUNT; i++) {
@@ -1661,10 +1471,7 @@ finish_malformed(struct verify_ctx *ctx, const char *reason)
             ck_fail(ctx, i, "(reply unusable: %s)", reason);
         }
     }
-    r = result_json(ctx, "FAIL");
-    json_object_object_add(r, "error", json_object_new_string(reason));
-    puts(json_object_to_json_string_ext(r, JSON_C_TO_STRING_PRETTY | JSON_C_TO_STRING_NOSLASHESCAPE));
-    json_object_put(r);
+    print_result(ctx, "FAIL", NULL);
     return EXIT_FAIL;
 }
 
@@ -1677,7 +1484,7 @@ usage(FILE *out)
 {
     fprintf(out,
         "usage: %s --reply REPLY.xml --nonce NONCE.bin --ak AK.pem [--ak-qname AK.qname]\n"
-        "       [--golden PCRS.json] [--state STATE.json] [--dump DIR]\n"
+        "       [--golden GOLDEN.xml] [--dump DIR]\n"
         "\n"
         "Verify a tpm20-challenge-response-attestation reply (RFC 9684) against the nonce that was sent,\n"
         "the enrolled AK and the reference PCR values (doc/design/05_challenge_response.md §5.2).\n"
@@ -1686,10 +1493,11 @@ usage(FILE *out)
         "  --nonce     nonce.bin written by make_challenge.sh (1..64 bytes)\n"
         "  --ak        AK public key, PEM SubjectPublicKeyInfo (enroll/ak-cert-0.pem)\n"
         "  --ak-qname  AK qualified name, raw bytes (enroll/ak-cert-0.qname); check 8 is skipped without it\n"
-        "  --golden    reference values ref-values/pcrs-sha256.json; check 6 is skipped without it (no PASS)\n"
-        "  --state     previous clockInfo state/<certificate-name>.json; created or updated unless the result is FAIL\n"
+        "  --golden    reference values: a reply.xml captured in a known-good state (ref-values/golden.xml);\n"
+        "              check 6 is skipped without it (no PASS)\n"
         "  --dump DIR  write quote.msg, quote.sig and pcrs.bin for tpm2_checkquote (§5.3)\n"
         "\n"
+        "output: one line per check, \"pcr <bank> <index> <hex>\" lines, then \"result PASS|FAIL|INCOMPLETE\"\n"
         "exit status: 0 = PASS, 1 = FAIL or INCOMPLETE (a check was skipped), 2 = bad input\n", progname);
 }
 
@@ -1702,26 +1510,23 @@ main(int argc, char **argv)
         { "ak",       required_argument, NULL, 'a' },
         { "ak-qname", required_argument, NULL, 'q' },
         { "golden",   required_argument, NULL, 'g' },
-        { "state",    required_argument, NULL, 's' },
         { "dump",     required_argument, NULL, 'd' },
         { "help",     no_argument,       NULL, 'h' },
         { NULL, 0, NULL, 0 }
     };
-    struct verify_ctx *ctx = xcalloc(1, sizeof *ctx);
+    rats_verify_ctx *ctx = xcalloc(1, sizeof *ctx);
     struct xnode *root = NULL;
-    struct json_object *r;
     const char *result;
-    char err[512];
+    char err[512], cmd[8192];
     int c, rc;
 
-    while ((c = getopt_long(argc, argv, "r:n:a:q:g:s:d:h", longopts, NULL)) != -1) {
+    while ((c = getopt_long(argc, argv, "r:n:a:q:g:d:h", longopts, NULL)) != -1) {
         switch (c) {
         case 'r': ctx->opt.reply = optarg; break;
         case 'n': ctx->opt.nonce = optarg; break;
         case 'a': ctx->opt.ak = optarg; break;
         case 'q': ctx->opt.ak_qname = optarg; break;
         case 'g': ctx->opt.golden = optarg; break;
-        case 's': ctx->opt.state = optarg; break;
         case 'd': ctx->opt.dump = optarg; break;
         case 'h': usage(stdout); return EXIT_PASS;
         default: usage(stderr); return EXIT_USAGE;
@@ -1750,22 +1555,16 @@ main(int argc, char **argv)
     check_qualified_signer(ctx);
 
     result = result_of(ctx);
-    r = result_json(ctx, result);
     if (ctx->opt.dump) {
-        json_object_object_add(r, "dump", write_dump(ctx));
+        write_dump(ctx, cmd, sizeof cmd);
     }
-    if (ctx->opt.state && strcmp(result, "FAIL")) {
-        update_state(ctx, result);
-    }
-    puts(json_object_to_json_string_ext(r, JSON_C_TO_STRING_PRETTY | JSON_C_TO_STRING_NOSLASHESCAPE));
-    json_object_put(r);
+    print_result(ctx, result, ctx->opt.dump ? cmd : NULL);
     rc = strcmp(result, "PASS") ? EXIT_FAIL : EXIT_PASS;
 
 out:
     xnode_free(root);
     EVP_PKEY_free(ctx->ak);
-    json_object_put(ctx->golden);
-    json_object_put(ctx->prev_state);
+    free(ctx->golden_cn);
     free(ctx->certificate_name);
     free(ctx->quote_data);
     free(ctx->quote_sig);

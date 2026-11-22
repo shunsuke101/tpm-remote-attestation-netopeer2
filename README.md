@@ -13,7 +13,7 @@ NETCONF（netopeer2 + sysrepo）と RFC 9684 の YANG `ietf-tpm-remote-attestati
 | `doc/design/` | 設計書（README、01〜06）。§9 にこのリポジトリのディレクトリ構成 |
 | `doc/notes/` | 研究ノート（日付付き）。`doc/*.pdf` は RFC 6241/6242/7950/8348/9334/9683/9684 と TCG TPM 2.0 Library Part 2/3 |
 | `attester/` | guest 側。plugin のソース（`src/`）、YANG（`yang/`）、初期設定と NACM（`config/`）、`provision_ak.sh`、systemd の drop-in、導入スクリプト |
-| `verifier/` | host 側。C の Verifier `src/rats-verify.c`、`src/make_challenge.sh`、`templates/`。ビルドすると `build/rats-verify` と作業ディレクトリ `build/verifier/`（`enroll/`、`ref-values/`、`state/`、`out/`）ができる。詳細は [verifier/README.md](verifier/README.md) |
+| `verifier/` | host 側。C の Verifier `src/rats-verify.c`、`src/make_challenge.sh`、`templates/`。ビルドすると `build/rats-verify` と作業ディレクトリ `build/verifier/`（`enroll/`、`ref-values/`、`out/`）ができる。詳細は [verifier/README.md](verifier/README.md) |
 | `tests/` | yanglint による検証と、テスト計画への参照 |
 | `CMakeLists.txt`、`CMakeModules/` | attester（guest 向け plugin）と verifier（host 向け `rats-verify`）のビルド。Find モジュールは Netopeer2 から流用（BSD-3） |
 
@@ -32,7 +32,6 @@ libsystemd-dev
 libtss-dev
 tpm2-tools
 libexpat1-dev
-libjson-c-dev
 
 ## 使い方（概要）
 client(verifier):
@@ -71,5 +70,5 @@ sudo systemctl daemon-reload && sudo systemctl enable --now sysrepo-plugind
 
 ## 状態（2026-10-14）
 - 手順 ⑤: attester（`attester/src/`）は guest の sysrepo-plugind で動いており、host の netopeer2-cli から quote が返る（2026-10-14、テスト N-1）。
-  Verifier は C の `rats-verify`（`verifier/src/rats-verify.c`）で、同じ応答の検査 1〜5、7、8 が通った。golden（`build/verifier/ref-values/pcrs-sha256.json`）は未作成なので
+  Verifier は C の `rats-verify`（`verifier/src/rats-verify.c`）で、同じ応答の検査 1〜5、7、8 が通った。golden（`build/verifier/ref-values/golden.xml`）は未作成なので
   結果はまだ INCOMPLETE。設計は [doc/design/05_challenge_response.md](doc/design/05_challenge_response.md)。

@@ -109,7 +109,7 @@ rats_load_pcr_banks(sr_session_ctx_t *sess, const struct rats_conf *conf, struct
         return rc;
     }
     if (!data || !data->tree) {
-        snprintf(errmsg, errlen, "tpm[name='%s'] is not configured in running (doc/design/04 §5)", conf->tpm_name);
+        snprintf(errmsg, errlen, "tpm[name='%s'] is not configured in running ", conf->tpm_name);
         rc = SR_ERR_NOT_FOUND;
         goto cleanup;
     }
@@ -118,7 +118,7 @@ rats_load_pcr_banks(sr_session_ctx_t *sess, const struct rats_conf *conf, struct
     snprintf(xpath, sizeof xpath, RATS_XPATH_SUPPORT "/tpms/tpm[name='%s']/certificates/certificate[name='%s']",
             conf->tpm_name, conf->certificate_name);
     if (lyd_find_path(data->tree, xpath, 0, &node)) {
-        snprintf(errmsg, errlen, "certificate[name='%s'] is not configured under tpm[name='%s'] (doc/design/04 §5)",
+        snprintf(errmsg, errlen, "certificate[name='%s'] is not configured under tpm[name='%s'] ",
                 conf->certificate_name, conf->tpm_name);
         rc = SR_ERR_NOT_FOUND;
         goto cleanup;

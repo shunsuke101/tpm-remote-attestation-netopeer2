@@ -47,7 +47,7 @@ Ubuntu 24.04 の libssh は 0.10 系、OpenSSL は 3.0 系なので、条件を�
 | `libsystemd-dev` | 必須 | 不要 | netopeer2 は libsystemd が見つかったときだけ `netopeer2-server.service`（Type=notify）を生成してインストールする（[02](02_netopeer2_systemd.md)） |
 | `libtss2-dev` | 必須 | 必須 | `rats-attester.so`（リポジトリの `attester/`）が tss2-esys、tss2-mu、tss2-tctildr、tss2-rc を使う。libcrypto（`libssl-dev`。§2.1 の共通の依存に含まれる）も使う。host では `rats-verify`（`verifier/`）が tss2-mu で TPM の構造体を unmarshal する |
 | `tpm2-tools` | 必須 | 必須 | guest では AK の準備に、host では `tpm2_checkquote` による二重確認に使う（[05](05_challenge_response.md)） |
-| `libexpat1-dev`, `libjson-c-dev` | 不要 | 必須 | `rats-verify`（C の Verifier。[05](05_challenge_response.md) §5.2）が reply.xml の XML と golden / state / 結果の JSON を扱う。無ければ CMake は `BUILD_VERIFIER` を OFF にして attester だけを構成する |
+| `libexpat1-dev` | 不要 | 必須 | `rats-verify`（C の Verifier。[05](05_challenge_response.md) §5.2）が reply.xml と golden（正常時の reply.xml）の XML を読む。無ければ CMake は `BUILD_VERIFIER` を OFF にして attester だけを構成する |
 | `pipx`（xym、pyang） | 不要 | 必須 | RFC から YANG を抽出して検証する（[04](04_rfc9684_yang.md)） |
 
 guest で実行する例:
@@ -63,7 +63,7 @@ host で実行する例:
 ```bash
 # host
 bash ~/github/bin/libnetconf2_need_package.sh
-sudo apt install -y tpm2-tools libtss2-dev libexpat1-dev libjson-c-dev pipx
+sudo apt install -y tpm2-tools libtss2-dev libexpat1-dev pipx
 pipx install xym && pipx install pyang
 ```
 

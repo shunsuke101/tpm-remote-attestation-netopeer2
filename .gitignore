@@ -6,8 +6,6 @@ build/
 *.o
 
 # verifier の生成物
-verifier/state/*
-!verifier/state/.gitkeep
 verifier/out/*
 !verifier/out/.gitkeep
 verifier/nonce.bin

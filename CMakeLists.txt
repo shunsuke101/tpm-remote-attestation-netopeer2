@@ -30,7 +30,7 @@ set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Wextra -std=c99")
 # options
 #
 option(BUILD_ATTESTER "Build and install the rats-attester Attester sysrepo-plugind plugin (guest side) needs libyang/sysrepo/tss2" ON)
-option(BUILD_VERIFIER "Build and install the rats-verify Verifier command (host side) needs libexpat1-dev, libjson-c-dev, libtss2-dev, libssl-dev" ON)
+option(BUILD_VERIFIER "Build and install the rats-verify Verifier command (host side) needs libexpat1-dev, libtss2-dev, libssl-dev" ON)
 
 #
 # checks
@@ -41,8 +41,6 @@ option(BUILD_VERIFIER "Build and install the rats-verify Verifier command (host 
 find_package(PkgConfig REQUIRED)
 if(PkgConfig_FOUND)
 	if(BUILD_VERIFIER)
-    	# json-c (golden, state and result JSON)
-   	 pkg_check_modules(JSONC REQUIRED IMPORTED_TARGET json-c)
     	# tss2-mu (unmarshal TPM2B_ATTEST / TPMS_ATTEST / TPMT_SIGNATURE)
     	pkg_check_modules(TSS2_MU REQUIRED IMPORTED_TARGET tss2-mu)
     	# expat (XML)
