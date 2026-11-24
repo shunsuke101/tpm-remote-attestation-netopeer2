@@ -45,7 +45,7 @@ sequenceDiagram
 
 | 鍵 | 階層 | アルゴリズム | 属性 | 永続ハンドル |
 |---|---|---|---|---|
-| EK | endorsement | RSA2048（TCG の既定テンプレート） | 既定 | `0x81010001` |
+| EK | endorsement | ECC NIST P-256（TCG の既定テンプレート） | 既定 | `0x81010001` |
 | AK | endorsement（EK の子） | ECC NIST P-256、ECDSA、SHA-256 | `fixedtpm\|fixedparent\|sensitivedataorigin\|userwithauth\|restricted\|sign`（tpm2_createak の既定） | `0x81010002` |
 
 AK を EK の子（endorsement 階層）にする理由:
@@ -81,16 +81,16 @@ sudo が要らない理由と前提:
 export TPM2TOOLS_TCTI=${TPM2TOOLS_TCTI:-device:/dev/tpmrm0}
 handles=$(tpm2_getcap handles-persistent)
 
-# 永続ハンドルが無いときだけ作る。ak.ctx などの途中のファイルは一時ディレクトリに置いて捨てる
-tpm2_createek -c 0x81010001 -G rsa -u "$TMP/ek.pub"
-tpm2_createak -C 0x81010001 -c "$TMP/ak.ctx" -G ecc -g sha256 -s ecdsa -u "$TMP/ak.pub" -n "$TMP/ak.name"
+# 永続ハンドルが無いときだけ作る。ak.ctx は一時ディレクトリに置いて捨てる
+tpm2_createek -c 0x81010001 -G ecc
+tpm2_createak -C 0x81010001 -c "$TMP/ak.ctx" -G ecc -g sha256 -s ecdsa
 tpm2_evictcontrol -C o -c "$TMP/ak.ctx" 0x81010002
 
 # 鍵が前からあった場合も同じファイルがそろうよう、公開情報は毎回 TPM から読み直して書き出す
-tpm2_readpublic -c 0x81010001 -f tss -o keys/ek.pub -n keys/ek.name
+tpm2_readpublic -c 0x81010001 -f tss -o keys/ek.pub
 tpm2_readpublic -c 0x81010001 -f pem -o keys/ek.pem
 tpm2_readpublic -c 0x81010002 -f tss -o keys/ak.pub
-tpm2_readpublic -c 0x81010002 -f pem -o keys/ak-cert-0.pem -n keys/ak-cert-0.name -q keys/ak-cert-0.qname
+tpm2_readpublic -c 0x81010002 -f pem -o keys/ak-cert-0.pem -q keys/ak-cert-0.qname
 ```
 
 `build/keys/` に書き出すもの:
@@ -99,13 +99,11 @@ tpm2_readpublic -c 0x81010002 -f pem -o keys/ak-cert-0.pem -n keys/ak-cert-0.nam
 |---|---|---|
 | `ek.pub` | EK の公開部分（TPM2B_PUBLIC。tpm2-tools の tss 形式） | credential activation（[06](06_future_extensions.md) §2） |
 | `ek.pem` | EK の公開鍵（SubjectPublicKeyInfo の PEM） | 同上 |
-| `ek.name` | EK の name | 同上 |
 | `ak.pub` | AK の公開部分（TPM2B_PUBLIC） | `tpm2_makecredential` など |
 | `ak-cert-0.pem` | AK の公開鍵（SubjectPublicKeyInfo の PEM） | Verifier に登録する（§2.3）。署名検証（§5.2 の検査 1） |
-| `ak-cert-0.name` | AK の name | Verifier に登録する。plugin の起動時のログと照合する |
 | `ak-cert-0.qname` | AK の qualified name | Verifier に登録する。TPMS_ATTEST の `qualifiedSigner` と比べる（§5.2 の検査 8） |
 
-- 鍵の本体（秘密鍵）は TPM の中にあり、外には出ない。書き出すのは公開部分と name だけ。
+- 鍵の本体（秘密鍵）は TPM の中にあり、外には出ない。書き出すのは公開部分と qualified name だけ。
 - `ak-cert-0.pem` は X.509 証明書ではない。ファイル名は certificate-name（`ak-cert-0`）に合わせた。
 - `build/` は git の管理外（`.gitignore`）なので、`build/keys/` も commit されない。`build/` を消すと公開情報も消えるが、
   鍵は TPM の永続ハンドルに残っているので、`./provision_ak.sh` を実行し直せば同じ内容が書き出される。
@@ -115,7 +113,7 @@ tpm2_readpublic -c 0x81010002 -f pem -o keys/ak-cert-0.pem -n keys/ak-cert-0.nam
 ```bash
 # host
 cd ~/github/tpm-remote-attestation-netopeer2/build/verifier/enroll
-for f in ak-cert-0.pem ak-cert-0.name ak-cert-0.qname; do
+for f in ak-cert-0.pem ak-cert-0.qname; do
     ssh -p 2222 ubuntu@localhost "cat tpm-remote-attestation-netopeer2/build/keys/$f" > "$f"
 done
 sha256sum ak-cert-0.* > ENROLLED.sha256      # 登録した日時と一緒に記録しておく

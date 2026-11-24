@@ -46,11 +46,13 @@ if(NOT SRPD_PLUGINS_PATH)
 endif()
 set(SYSTEMD_DROPIN_DIR "/etc/systemd/system/sysrepo-plugind.service.d" CACHE PATH "Drop-in directory of sysrepo-plugind.service")
 set(YANG_MODULE_DIR "${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_DATADIR}/yang/modules/tpm-remote-attestation-netopeer2" CACHE STRING "Directory where to copy the YANG modules to")
+set(DATA_DIR "${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_DATADIR}/tpm-remote-attestation-netopeer2" CACHE STRING "Directory with shared tpm-remote-attestation-netopeer2 data (scripts, config)")
 
 message(STATUS "rats-attester plugin dir:  ${SRPD_PLUGINS_PATH}")
 message(STATUS "rats-attester conf:        ${RATS_ATTESTER_CONF}")
 message(STATUS "sysrepo-plugind drop-in:   ${SYSTEMD_DROPIN_DIR}")
 message(STATUS "YANG modules dir:          ${YANG_MODULE_DIR}")
+message(STATUS "attester data dir:         ${DATA_DIR} (scripts/ config/)")
 message(STATUS "provision_ak.sh:           ${RATS_ATTESTER_WORK_DIR}/provision_ak.sh (keys -> ${RATS_ATTESTER_WORK_DIR}/keys)")
 
 get_filename_component(RATS_ATTESTER_CONF_DIR "${RATS_ATTESTER_CONF}" DIRECTORY)
@@ -58,6 +60,39 @@ get_filename_component(RATS_ATTESTER_CONF_NAME "${RATS_ATTESTER_CONF}" NAME)
 
 install(TARGETS rats-attester DESTINATION ${SRPD_PLUGINS_PATH})
 install(FILES rats-attester.conf DESTINATION ${RATS_ATTESTER_CONF_DIR} RENAME ${RATS_ATTESTER_CONF_NAME})
-install(PROGRAMS scripts/install_yang.sh scripts/install_config.sh DESTINATION ${CMAKE_INSTALL_SBINDIR})
 install(FILES systemd/sysrepo-plugind.service.d/10-rats-attester.conf DESTINATION ${SYSTEMD_DROPIN_DIR})
 install(DIRECTORY yang/ DESTINATION ${YANG_MODULE_DIR} FILES_MATCHING PATTERN "*.yang")
+install(DIRECTORY scripts/ DESTINATION ${DATA_DIR}/scripts USE_SOURCE_PERMISSIONS)
+install(DIRECTORY config/ DESTINATION ${DATA_DIR}/config FILES_MATCHING PATTERN "*.xml")
+
+# register the YANG modules (from YANG_MODULE_DIR installed above)
+install(CODE "
+    message(STATUS \"Installing missing sysrepo modules (install_yang.sh)...\")
+    execute_process(COMMAND \"\$ENV{DESTDIR}${DATA_DIR}/scripts/install_yang.sh\" \"\$ENV{DESTDIR}${YANG_MODULE_DIR}\"
+            RESULT_VARIABLE CMD_RES
+            OUTPUT_VARIABLE CMD_OUT
+            ERROR_VARIABLE CMD_ERR
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_STRIP_TRAILING_WHITESPACE)
+    if(NOT CMD_RES EQUAL 0)
+        string(REPLACE \"\\n\" \"\\n \" CMD_OUT_F \"\${CMD_OUT}\")
+        string(REPLACE \"\\n\" \"\\n \" CMD_ERR_F \"\${CMD_ERR}\")
+        message(FATAL_ERROR \" OUTPUT:\\n \${CMD_OUT_F}\\n ERROR:\\n \${CMD_ERR_F}\")
+    endif()
+")
+
+# put rats-init.xml and nacm-rats.xml into running and startup (needs the modules registered above)
+install(CODE "
+    message(STATUS \"Importing the initial configuration and the NACM rules (install_config.sh)...\")
+    execute_process(COMMAND \"\$ENV{DESTDIR}${DATA_DIR}/scripts/install_config.sh\" \"\$ENV{DESTDIR}${DATA_DIR}/config\"
+            RESULT_VARIABLE CMD_RES
+            OUTPUT_VARIABLE CMD_OUT
+            ERROR_VARIABLE CMD_ERR
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_STRIP_TRAILING_WHITESPACE)
+    if(NOT CMD_RES EQUAL 0)
+        string(REPLACE \"\\n\" \"\\n \" CMD_OUT_F \"\${CMD_OUT}\")
+        string(REPLACE \"\\n\" \"\\n \" CMD_ERR_F \"\${CMD_ERR}\")
+        message(FATAL_ERROR \" OUTPUT:\\n \${CMD_OUT_F}\\n ERROR:\\n \${CMD_ERR_F}\")
+    endif()
+")

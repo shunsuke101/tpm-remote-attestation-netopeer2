@@ -91,7 +91,7 @@ RFC 9684 の YANG モジュール `ietf-tpm-remote-attestation` に定義され�
 | 依存モジュール | `ietf-hardware@2018-03-13`、`iana-hardware@2018-03-13`（RFC 8348）、`ietf-keystore@2024-10-10`（RFC 9642、libnetconf2 が導入する）、`ietf-yang-types`（libyang に内蔵） |
 | 有効にしない feature | `mtpm`、`bios`、`ima`、`netequip_boot`、`tpm12`、`ietf-hardware:entity-mib` |
 | TPM 名 | `tpm0` |
-| EK | RSA2048、永続ハンドル `0x81010001` |
+| EK | ECC NIST P-256、永続ハンドル `0x81010001` |
 | AK | EK 配下の ECC NIST P-256 / ECDSA / SHA-256 の restricted signing key。永続ハンドル `0x81010002` |
 | certificate-name | `ak-cert-0`（type `local-attestation-certificate`）。X.509 証明書は作らず、AK を指す識別子として使う |
 | PCR bank | sha256。`tpm20-pcr-bank` には PCR 0〜10 を設定する |

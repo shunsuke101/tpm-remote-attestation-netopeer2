@@ -65,7 +65,9 @@ cd build
 sudo make install
 cd attester
 ./provision_ak.sh                            # 05 §2.2。sudo なし。EK と AK の公開情報を build/keys/ に書き出す
-sudo systemctl daemon-reload && sudo systemctl enable --now sysrepo-plugind
+sudo systemctl daemon-reload 
+sudo systemctl enable --now sysrepo-plugind
+sudo systemctl restart sysrepo-plugind
 ```
 
 ## 状態（2026-10-14）
