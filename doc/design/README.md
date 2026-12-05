@@ -82,7 +82,7 @@ RFC 9684 の YANG モジュール `ietf-tpm-remote-attestation` に定義され�
 | Attester の設定 | `/etc/rats-attester.conf` |
 | Verifier の実装 | C の `rats-verify`（`verifier/src/rats-verify.c`。host でビルドし、作業ディレクトリ `build/verifier/` から `../rats-verify` を実行する。[05](05_challenge_response.md) §5.2） |
 | Verifier のファイル | 作業ディレクトリ `build/verifier/`（cmake の構成時にできる。[05](05_challenge_response.md) §5.1）の `enroll/`（AK の公開情報）、`ref-values/golden.xml`（golden。既知の正常状態で取った reply.xml）、`out/`（nonce、challenge、reply）。`build/` を消すと一緒に消える |
-| EK と AK の公開情報 | guest の `~/tpm-remote-attestation-netopeer2/build/keys/`（cmake の構成時にコピーされる `build/provision_ak.sh` を sudo なしで実行して書き出す。[05](05_challenge_response.md) §2.2） |
+| AK の公開情報 | guest の `~/tpm-remote-attestation-netopeer2/build/keys/`（cmake の構成時にコピーされる `build/provision_ak.sh` を sudo なしで実行して書き出す。[05](05_challenge_response.md) §2.2） |
 | guest の NETCONF ポート | 830（netopeer2 の既定。`merge_config.sh` はポートを指定せず、ietf-netconf-server の既定値 830 が使われる） |
 | host から見たポート | `localhost:8300`（QEMU の `hostfwd=tcp::8300-:830`） |
 | SSH（既存） | `localhost:2222` → guest:22（`ssh -p 2222 ubuntu@localhost`） |
@@ -91,7 +91,7 @@ RFC 9684 の YANG モジュール `ietf-tpm-remote-attestation` に定義され�
 | 依存モジュール | `ietf-hardware@2018-03-13`、`iana-hardware@2018-03-13`（RFC 8348）、`ietf-keystore@2024-10-10`（RFC 9642、libnetconf2 が導入する）、`ietf-yang-types`（libyang に内蔵） |
 | 有効にしない feature | `mtpm`、`bios`、`ima`、`netequip_boot`、`tpm12`、`ietf-hardware:entity-mib` |
 | TPM 名 | `tpm0` |
-| EK | ECC NIST P-256、永続ハンドル `0x81010001` |
+| EK | ECC NIST P-256。永続化しない（AK を作るときに生成する） |
 | AK | EK 配下の ECC NIST P-256 / ECDSA / SHA-256 の restricted signing key。永続ハンドル `0x81010002` |
 | certificate-name | `ak-cert-0`（type `local-attestation-certificate`）。X.509 証明書は作らず、AK を指す識別子として使う |
 | PCR bank | sha256。`tpm20-pcr-bank` には PCR 0〜10 を設定する |
@@ -188,7 +188,6 @@ tpm-remote-attestation-netopeer2/
 │   │   ├── tpm.c / tpm.h         # ESAPI のラッパー
 │   │   ├── rats-support-structures.c              # 状態データ（05 §3.7）
 │   │   ├── tpm20-challenge-response-attestation.c # RPC 本体（05 §3.5）
-│   │   ├── tpm12-challenge-response-attestation.c # スタブ（operation-not-supported）
 │   │   └── log-retrieval.c                        # スタブ（06 §1）
 │   ├── yang/                     # RFC から抽出した YANG（04）+ SHA256SUMS
 │   ├── config/                   # rats-init.xml、nacm-rats.xml（04）

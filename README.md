@@ -57,14 +57,12 @@ server(attester):
 ```bash
 git clone tpm-remote-attestation-netopeer2 
 cd tpm-remote-attestation-netopeer2
-sudo attester/scripts/install_yang.sh        # 04 §4（済み。再実行しても登録済みは飛ばす）これは消したい
-sudo attester/scripts/install_config.sh      # 04 §5、§7.3（済み）これは消したい
 cmake -S . -B build
 cmake --build build
 cd build
-sudo make install
+sudo make install                           
 cd attester
-./provision_ak.sh                            # 05 §2.2。sudo なし。EK と AK の公開情報を build/keys/ に書き出す
+./provision_ak.sh                            # 05 §2.2。sudo なし。AK の公開情報を build/keys/ に書き出す
 sudo systemctl daemon-reload 
 sudo systemctl enable --now sysrepo-plugind
 sudo systemctl restart sysrepo-plugind

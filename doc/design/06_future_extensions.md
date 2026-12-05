@@ -77,6 +77,8 @@ sudo systemctl restart netopeer2-server sysrepo-plugind
 
 課題:
 
+- `provision_ak.sh` は EK を永続化せず、EK の公開情報も書き出さない（[05](05_challenge_response.md) §2.1）。
+  Attester は `tpm2_createek -c <ek.ctx> -G ecc -u <ek.pub>` で AK の親と同じ EK を再生成し、公開鍵を Verifier に渡し、`tpm2_activatecredential` に `ek.ctx` を使う。
 - EK が正当な TPM のものであることを示すには、EK 証明書が必要。swtpm は `swtpm_setup --create-ek-cert` に自前の CA を指定すると、EK 証明書を作れる。
   ただし、`bin/tpm_emulator.sh` は今のところ swtpm_setup を使っていない。
 - RFC 9684 の YANG には、credential activation の RPC が無い。独自の RPC を定義する（別モジュールで augment するなど）か、SSH 経由のスクリプトで行う。
@@ -130,4 +132,4 @@ AK を keystore に登録すれば、Verifier は NETCONF の `get-config` で A
 - **性能の測定**: swtpm と TCG（RISC-V エミュレーション）の環境で、Quote、PCR_Read、NETCONF の往復、検証にかかる時間を測る。
   旧方式（SSH 証明書）や subsystem 案と比べる材料にする。
 - **TPM 1.2 対応**（`tpm12-challenge-response-attestation`）: 対象外。swtpm は TPM 1.2 も扱えるが、研究上の必要が無い。
-  この RPC には `if-feature "taa:tpm12"` があり、feature `tpm12` を有効にしていないのでスキーマに無い。`attester/src/tpm12-challenge-response-attestation.c` は、RPC がスキーマにあるときだけ購読して `operation-not-supported` を返す。
+  この RPC には `if-feature "taa:tpm12"` があり、feature `tpm12` を有効にしていないのでスキーマに無い。`rats-attester.so` はこの RPC を購読しない（スタブも置かない）。

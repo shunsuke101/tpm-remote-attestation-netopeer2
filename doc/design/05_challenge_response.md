@@ -45,7 +45,7 @@ sequenceDiagram
 
 | 鍵 | 階層 | アルゴリズム | 属性 | 永続ハンドル |
 |---|---|---|---|---|
-| EK | endorsement | ECC NIST P-256（TCG の既定テンプレート） | 既定 | `0x81010001` |
+| EK | endorsement | ECC NIST P-256（TCG の既定テンプレート） | 既定 | なし（永続化しない） |
 | AK | endorsement（EK の子） | ECC NIST P-256、ECDSA、SHA-256 | `fixedtpm\|fixedparent\|sensitivedataorigin\|userwithauth\|restricted\|sign`（tpm2_createak の既定） | `0x81010002` |
 
 AK を EK の子（endorsement 階層）にする理由:
@@ -54,6 +54,13 @@ AK を EK の子（endorsement 階層）にする理由:
   旧方式の AK は owner 階層のプライマリの子だったので、難読化されていた。
   EK の子にすると、これらの値をそのまま読めるので、Verifier で再起動を検出できる（§5.2 の検査 7）。
 - RFC 9683 の LAK に近い構成になり、将来 credential activation を追加しやすい（[06](06_future_extensions.md) §2）。
+
+EK を永続化しない理由:
+
+- EK が要るのは、AK を作るときの親としてだけ。AK は永続化するので、その後の quote に EK は要らない。
+- EK は primary key なので、同じ seed とテンプレートから同じ鍵を再生成できる（TPM 2.0 Library Part 3 §24.1.1）。
+  AK は TPM の乱数から作る鍵で、再生成できないので永続化する。
+- 鍵の永続化は NV の領域を使うので、TCG は通常は推奨していない（TPM 2.0 Keys for Device Identity and Attestation §7.3）。
 
 ### 2.2 `provision_ak.sh`
 
@@ -73,7 +80,7 @@ sudo が要らない理由と前提:
   入っていなければ、スクリプトは `sudo usermod -aG tss ubuntu` を案内して終了する（入れたあとは再ログインが要る）。
 - `/dev/tpm0` は `tss:root 0660` で、`ubuntu` からは開けない。tpm2-tools は TCTI を指定しないと既定の探索順で選ぶので、
   スクリプトは `TPM2TOOLS_TCTI=device:/dev/tpmrm0` に固定する（plugin の `tcti` と同じ）。
-- EK と AK の作成、永続化（`tpm2_evictcontrol -C o`）に要る owner 階層と endorsement 階層の認可値は空なので、OS の権限は要らない。
+- EK と AK の作成、AK の永続化（`tpm2_evictcontrol -C o`）に要る owner 階層と endorsement 階層の認可値は空なので、OS の権限は要らない。
 
 スクリプトが行うこと（全文は `attester/provision_ak.sh`）:
 
@@ -81,14 +88,12 @@ sudo が要らない理由と前提:
 export TPM2TOOLS_TCTI=${TPM2TOOLS_TCTI:-device:/dev/tpmrm0}
 handles=$(tpm2_getcap handles-persistent)
 
-# 永続ハンドルが無いときだけ作る。ak.ctx は一時ディレクトリに置いて捨てる
-tpm2_createek -c 0x81010001 -G ecc
-tpm2_createak -C 0x81010001 -c "$TMP/ak.ctx" -G ecc -g sha256 -s ecdsa
+# AK の永続ハンドルが無いときだけ作る。ek.ctx と ak.ctx は一時ディレクトリに置いて捨てる
+tpm2_createek -c "$TMP/ek.ctx" -G ecc
+tpm2_createak -C "$TMP/ek.ctx" -c "$TMP/ak.ctx" -G ecc -g sha256 -s ecdsa
 tpm2_evictcontrol -C o -c "$TMP/ak.ctx" 0x81010002
 
 # 鍵が前からあった場合も同じファイルがそろうよう、公開情報は毎回 TPM から読み直して書き出す
-tpm2_readpublic -c 0x81010001 -f tss -o keys/ek.pub
-tpm2_readpublic -c 0x81010001 -f pem -o keys/ek.pem
 tpm2_readpublic -c 0x81010002 -f tss -o keys/ak.pub
 tpm2_readpublic -c 0x81010002 -f pem -o keys/ak-cert-0.pem -q keys/ak-cert-0.qname
 ```
@@ -97,16 +102,14 @@ tpm2_readpublic -c 0x81010002 -f pem -o keys/ak-cert-0.pem -q keys/ak-cert-0.qna
 
 | ファイル | 内容 | 使い道 |
 |---|---|---|
-| `ek.pub` | EK の公開部分（TPM2B_PUBLIC。tpm2-tools の tss 形式） | credential activation（[06](06_future_extensions.md) §2） |
-| `ek.pem` | EK の公開鍵（SubjectPublicKeyInfo の PEM） | 同上 |
-| `ak.pub` | AK の公開部分（TPM2B_PUBLIC） | `tpm2_makecredential` など |
+| `ak.pub` | AK の公開部分（TPM2B_PUBLIC。tpm2-tools の tss 形式） | credential activation（[06](06_future_extensions.md) §2）で AK の name を求めるときなど |
 | `ak-cert-0.pem` | AK の公開鍵（SubjectPublicKeyInfo の PEM） | Verifier に登録する（§2.3）。署名検証（§5.2 の検査 1） |
 | `ak-cert-0.qname` | AK の qualified name | Verifier に登録する。TPMS_ATTEST の `qualifiedSigner` と比べる（§5.2 の検査 8） |
 
 - 鍵の本体（秘密鍵）は TPM の中にあり、外には出ない。書き出すのは公開部分と qualified name だけ。
 - `ak-cert-0.pem` は X.509 証明書ではない。ファイル名は certificate-name（`ak-cert-0`）に合わせた。
 - `build/` は git の管理外（`.gitignore`）なので、`build/keys/` も commit されない。`build/` を消すと公開情報も消えるが、
-  鍵は TPM の永続ハンドルに残っているので、`./provision_ak.sh` を実行し直せば同じ内容が書き出される。
+  AK は TPM の永続ハンドルに残っているので、`./provision_ak.sh` を実行し直せば同じ内容が書き出される。
 
 ### 2.3 Verifier への登録（enrollment）
 
@@ -129,7 +132,7 @@ sha256sum ak-cert-0.* > ENROLLED.sha256      # 登録した日時と一緒に記
 ### 2.4 swtpm の状態が消えるリスク
 
 `bin/tpm_emulator.sh` は、swtpm の状態（NVRAM）を `/tmp/emulated_tpm` に置いている。
-WSL を再起動して `/tmp` が消えると、EK と AK も消える。
+WSL を再起動して `/tmp` が消えると、AK も消える。endorsement 階層の seed も新しくなるので、再生成される EK は別の鍵になる。
 
 - 影響: AK が変わる。Verifier の署名検証が失敗し（テスト E-15）、登録し直す必要がある。
 - 対策案（実装時に判断する）: `tpm_emulator.sh` の `--tpmstate dir=` を、`${TPM_STATE_DIR:-$HOME/swtpm/state}` のような永続的なディレクトリにする。
@@ -182,9 +185,9 @@ cp out/reply.xml ref-values/golden.xml
 - `rats-attester.so` は init で次を購読する。
   - RPC `/ietf-tpm-remote-attestation:tpm20-challenge-response-attestation`: TPM2_Quote を実行して出力を返す（§3.5）
   - `/ietf-tpm-remote-attestation:rats-support-structures/tpms/tpm` の状態データ（config false）（§3.7）
-  - RPC `tpm12-challenge-response-attestation` と `log-retrieval`: `operation-not-supported` を返す（§3.6）。
-    スキーマに RPC のノードが無いときは購読しない。`tpm12-challenge-response-attestation` には `if-feature "taa:tpm12"` があり、
-    feature `tpm12` を有効にしていないので、今の構成では購読されない
+  - RPC `log-retrieval`: `operation-not-supported` を返す（§3.6）。スキーマに RPC のノードが無いときは購読しない
+  - RPC `tpm12-challenge-response-attestation` は購読しない（TPM 1.2 は対象外。feature `tpm12` を有効にしていないので、スキーマにも無い。
+    [06](06_future_extensions.md) §6）
 - sysrepo-plugind は systemd で root として常駐する（`sysrepo-plugind.service`。[02](02_netopeer2_systemd.md) §1.3、§3）。
   plugin 自身は unit、`main()`、シグナル処理を持たない。TPM との起動順は、sysrepo-plugind の unit に drop-in で付ける。
 - ログは `SRPLG_LOG_ERR/WRN/INF/DBG("rats-attester", ...)` で出す。unit の `-d` により stderr に出て、journald に入る（`journalctl -u sysrepo-plugind`）。
@@ -201,7 +204,6 @@ cp out/reply.xml ref-values/golden.xml
 | `src/tpm.c` / `tpm.h` | ESAPI のラッパー: 初期化、AK の読み込み、Quote、PCR_Read（8 個ずつ繰り返す）、GetCapability、GetTestResult |
 | `src/tpm20-challenge-response-attestation.c` | RPC のコールバック（§3.5）と `rats_tpm20_cra_subscribe()` |
 | `src/rats-support-structures.c` | 状態データのコールバック（§3.7）と `rats_support_structures_subscribe()` |
-| `src/tpm12-challenge-response-attestation.c` | `operation-not-supported` を返す（TPM 1.2 は対象外。[06](06_future_extensions.md) §6） |
 | `src/log-retrieval.c` | `operation-not-supported` を返す（実装は [06](06_future_extensions.md) §1） |
 | `rats-attester.conf` | 設定ファイル（§3.3） |
 | `provision_ak.sh` | AK の準備（§2.2）。cmake の構成時に `build/` にコピーされ、sudo なしで実行する |
@@ -263,8 +265,7 @@ sysrepo-plugind は、`sr_connect()` と `sr_session_start(conn, SR_DS_RUNNING, 
    ```c
    sr_rpc_subscribe_tree(session, RATS_XPATH_TPM20_RPC, rpc_cb, app, 0, 0, &app->sub);
    sr_oper_get_subscribe(session, RATS_MOD_NAME, RATS_XPATH_TPM_OPER, oper_cb, app, SR_SUBSCR_OPER_MERGE, &app->sub);   /* §3.7 */
-   /* tpm12 と log-retrieval は、rats_schema_has_node() でスキーマに RPC のノードがあるときだけ購読する */
-   sr_rpc_subscribe_tree(session, RATS_XPATH_TPM12_RPC, tpm12_cb, app, 0, 0, &app->sub);
+   /* log-retrieval は、rats_schema_has_node() でスキーマに RPC のノードがあるときだけ購読する */
    sr_rpc_subscribe_tree(session, RATS_XPATH_LOG_RPC, log_cb, app, 0, 0, &app->sub);
    /* モジュールの「所有者」になるためだけの購読。change_cb は何もしない */
    sr_module_change_subscribe(session, RATS_MOD_NAME, NULL, change_cb, app, 0, SR_SUBSCR_DONE_ONLY, &app->sub);
@@ -390,10 +391,10 @@ include しないと implicit declaration の警告になる。
 | TPM のエラー | `operation-failed` | `SR_ERR_OPERATION_FAILED` | `Esys_Quote: ` + `Tss2_RC_Decode(rc)` |
 | 再試行しても pcrDigest が一致しない | `operation-failed` | `SR_ERR_OPERATION_FAILED` | `PCRs changed during quote` |
 | AK を読み込めない | `operation-failed` | `SR_ERR_OPERATION_FAILED` | `AK 0x81010002 not available` |
-| `tpm12-challenge-response-attestation`、`log-retrieval` | `operation-not-supported` | `SR_ERR_UNSUPPORTED` | `log-retrieval is not implemented (features bios/ima are disabled on this attester)` |
+| `log-retrieval` | `operation-not-supported` | `SR_ERR_UNSUPPORTED` | `log-retrieval is not implemented (features bios/ima are disabled on this attester)` |
 
 - YANG の検証（`pcr` の範囲 0..31、`tpm20-hash-algo` の must など）に反する入力は、`rats-attester.so` に届く前に sysrepo か netopeer2 が拒否する。
-- `ubuntu`（`verifiers`）から `tpm12-challenge-response-attestation` や `log-retrieval` を呼ぶと、NACM の `rats-deny-others` が先に拒否する（`access-denied`）。
+- `ubuntu`（`verifiers`）から `log-retrieval` を呼ぶと、NACM の `rats-deny-others` が先に拒否する（`access-denied`）。
   `operation-not-supported` が返るのは、NACM の対象外の root が guest で `sysrepocfg --rpc` を使ったときだけ。
 
 ### 3.7 状態データのコールバック
