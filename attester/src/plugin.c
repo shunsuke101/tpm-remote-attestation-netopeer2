@@ -336,8 +336,8 @@ sr_plugin_init_cb(sr_session_ctx_t *session, void **private_data)
     }
 
     /* 8. 購読（すべて app->sub を共有し、1 スレッドで直列に処理される） */
-    if ((rc = rats_tpm20_cra_subscribe(app, session)) || (rc = rats_tpm12_cra_subscribe(app, session)) ||
-            (rc = rats_log_retrieval_subscribe(app, session)) || (rc = rats_support_structures_subscribe(app, session)) ||
+    if ((rc = rats_tpm20_cra_subscribe(app, session)) || (rc = rats_log_retrieval_subscribe(app, session)) ||
+            (rc = rats_support_structures_subscribe(app, session)) ||
             (rc = sr_module_change_subscribe(session, RATS_MOD_NAME, NULL, change_cb, app, 0, SR_SUBSCR_DONE_ONLY,
             &app->sub))) {
         SRPLG_LOG_ERR(RATS_PLG_NAME, "subscribe: %s", sr_strerror(rc));

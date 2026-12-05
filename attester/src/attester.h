@@ -9,7 +9,6 @@
  *   tpm.c                                   ESAPI のラッパー（§3.4、§3.5、§3.7）
  *   rats-support-structures.c               /rats-support-structures/tpms/tpm の状態データ（§3.7）
  *   tpm20-challenge-response-attestation.c  RPC 本体（§3.5、§3.6）
- *   tpm12-challenge-response-attestation.c  スタブ: operation-not-supported（06 §6）
  *   log-retrieval.c                         スタブ: operation-not-supported（06 §1）
  */
 #ifndef RATS_ATTESTER_H
@@ -27,7 +26,6 @@
 
 #define RATS_MOD_NAME        "ietf-tpm-remote-attestation"
 #define RATS_XPATH_TPM20_RPC "/ietf-tpm-remote-attestation:tpm20-challenge-response-attestation"
-#define RATS_XPATH_TPM12_RPC "/ietf-tpm-remote-attestation:tpm12-challenge-response-attestation"
 #define RATS_XPATH_LOG_RPC   "/ietf-tpm-remote-attestation:log-retrieval"
 #define RATS_XPATH_TPM_OPER  "/ietf-tpm-remote-attestation:rats-support-structures/tpms/tpm"
 #define RATS_XPATH_SUPPORT   "/ietf-tpm-remote-attestation:rats-support-structures"
@@ -57,10 +55,9 @@ struct rats_banks {
 
 /*
  * 購読の登録。どれも app->sub を共有する。
- * tpm12 と log-retrieval は、スキーマに RPC のノードが無い（feature が無効）ときは警告を出して登録しない。
+ * log-retrieval は、スキーマに RPC のノードが無い（feature が無効）ときは警告を出して登録しない。
  */
 int rats_tpm20_cra_subscribe(struct rats_attester *app, sr_session_ctx_t *sess);
-int rats_tpm12_cra_subscribe(struct rats_attester *app, sr_session_ctx_t *sess);
 int rats_log_retrieval_subscribe(struct rats_attester *app, sr_session_ctx_t *sess);
 int rats_support_structures_subscribe(struct rats_attester *app, sr_session_ctx_t *sess);
 
