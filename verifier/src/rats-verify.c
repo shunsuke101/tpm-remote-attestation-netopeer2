@@ -1,10 +1,9 @@
 /*
  * rats-verify.c — tpm20-challenge-response-attestation の応答（reply.xml）を検証する Verifier（host 側）。
- * doc/design/05_challenge_response.md §5.2（検査 1〜8）、§5.3（--dump）
+ * doc/design/05_challenge_response.md §5.2（検査 1〜7）、§5.3（--dump）
  *
  * 使い方:
- *   rats-verify --reply out/reply.xml --nonce out/nonce.bin \
- *       --ak enroll/ak-cert-0.pem --ak-qname enroll/ak-cert-0.qname \
+ *   rats-verify --reply out/reply.xml --nonce out/nonce.bin --ak enroll/ak-cert-0.pem \
  *       --golden ref-values/golden.xml [--dump out/]
  *   終了コード: 0 = PASS、1 = FAIL（golden が無く PASS にできない INCOMPLETE も 1）、2 = 入力の誤り
  *   ref-valuesにmanifestが必要な時に必要になる
@@ -24,11 +23,7 @@
  *   5 pcr_digest       unsigned-pcr-values を selection の順に連結したハッシュ == pcrDigest
  *   6 golden           5 が通った PCR 値 == golden（golden に無い PCR は「未評価」。golden が無ければ PASS にしない）
  *   7 clock            safe == 1（clock、resetCount、restartCount は結果に記録するだけ）
- *   8 qualified_signer qualifiedSigner == ak-cert-0.qname
  *
- *
- *clock --stateの部分が必要か、json-cのgolden、state、結果の出力をする必要があるか？tpm2_checkquoteのquote.pcrは、pcrの値を連結して、それを出力することにする、quote.pcrsを出力する
- *quote-dataを取得し、quote-sig検証する、
  */
 #include <errno.h>
 #include <getopt.h>
@@ -102,14 +97,12 @@ struct xml_parse {
 
 
 enum check_id {
-    CK_SIGNATURE, CK_MAGIC_TYPE, CK_NONCE, CK_PCR_SELECT, CK_PCR_DIGEST, CK_GOLDEN, CK_CLOCK, CK_QUALIFIED_SIGNER, CK_COUNT
+    CK_SIGNATURE, CK_MAGIC_TYPE, CK_NONCE, CK_PCR_SELECT, CK_PCR_DIGEST, CK_GOLDEN, CK_CLOCK, CK_COUNT
 };
 
-//これイラン
 static const char *check_names[CK_COUNT] = {
-    "signature", "magic_type", "nonce", "pcr_select", "pcr_digest", "golden", "clock", "qualified_signer"
+    "signature", "magic_type", "nonce", "pcr_select", "pcr_digest", "golden", "clock"
 };
-//これいらん
 enum check_state { CK_PENDING, CK_OK, CK_FAIL, CK_SKIP };
 
 struct check {
@@ -126,7 +119,7 @@ struct pcr_value {
 };
 
 struct opts {
-    const char *reply, *nonce, *ak, *ak_qname, *golden, *dump;
+    const char *reply, *nonce, *ak, *golden, *dump;
 };
 
 /*quoteのverifyする時の構造体*/
@@ -139,8 +132,6 @@ struct rats_verify_ctx {
     uint8_t nonce[sizeof(TPMU_HA)];
     size_t nonce_len;
     EVP_PKEY *ak;
-    uint8_t qname[sizeof(TPMU_NAME)];
-    size_t qname_len;
     char *golden_cn;                    /* golden（正常時の reply.xml）の certificate-name。--golden が無ければ NULL */
     struct pcr_value golden[MAX_PCR_VALUES];    /* golden の unsigned-pcr-values */
     size_t ngolden;
@@ -194,7 +185,6 @@ die(int code, const char *fmt, ...)
     exit(code);
 }
 
-//?
 static void *
 xmalloc(size_t n)
 {
@@ -206,7 +196,6 @@ xmalloc(size_t n)
     return p;
 }
 
-//?
 static void *
 xcalloc(size_t n, size_t sz)
 {
@@ -218,7 +207,6 @@ xcalloc(size_t n, size_t sz)
     return p;
 }
 
-//?
 static char *
 xstrdup(const char *s)
 {
@@ -939,7 +927,7 @@ unmarshal_structures(rats_verify_ctx *ctx, char *err, size_t errlen)
 }
 
 /* ------------------------------------------------------------------------------------------------------------------
- * 検査 1〜8 check_ prefixの関数の引数はrats_verify_ctx *ctxで 戻り値はstatic voidになる
+ * 検査 1〜7 check_ prefixの関数の引数はrats_verify_ctx *ctxで 戻り値はstatic voidになる
  * ---------------------------------------------------------------------------------------------------------------- */
 
 /* 1 署名。tpm2_checkquote の verify() と同じく、TPMS_ATTEST のハッシュに対して EVP_PKEY_verify を行う。
@@ -1294,27 +1282,8 @@ check_clock(rats_verify_ctx *ctx)
     }
 }
 
-/* 8 qualifiedSigner */
-static void
-check_qualified_signer(rats_verify_ctx *ctx)
-{
-    const TPM2B_NAME *q = &ctx->attest.qualifiedSigner;
-    char got[2 * sizeof(TPMU_NAME) + 1];
-
-    if (!ctx->opt.ak_qname) {
-        ck_skip(ctx, CK_QUALIFIED_SIGNER, "(no --ak-qname)");
-        return;
-    }
-    if (q->size != ctx->qname_len || memcmp(q->name, ctx->qname, ctx->qname_len)) {
-        to_hex(q->name, q->size, got);
-        ck_fail(ctx, CK_QUALIFIED_SIGNER, "(qualifiedSigner %s != %s: quote by a key that is not enrolled)", got, ctx->opt.ak_qname);
-    } else {
-        ck_ok(ctx, CK_QUALIFIED_SIGNER, "(qualifiedSigner == %s)", ctx->opt.ak_qname);
-    }
-}
-
 /* ------------------------------------------------------------------------------------------------------------------
- * Verifier 側の入力（nonce、AK、qualified name、golden）
+ * Verifier 側の入力（nonce、AK、golden）
  * ---------------------------------------------------------------------------------------------------------------- */
 
 static void
@@ -1343,17 +1312,6 @@ load_inputs(rats_verify_ctx *ctx)
     if (!ctx->ak) {
         die(EXIT_USAGE, "%s: not a PEM public key (SubjectPublicKeyInfo): %s", ctx->opt.ak,
             ERR_error_string(ERR_get_error(), NULL));
-    }
-
-    /* qualified name: tpm2_readpublic -q の生のバイト列（TPM2B_NAME の name の部分） */
-    if (ctx->opt.ak_qname) {
-        buf = read_file(ctx->opt.ak_qname, &len);
-        if (len < 4 || len > sizeof ctx->qname) {
-            die(EXIT_USAGE, "%s: qualified name must be 4..%zu bytes, got %zu", ctx->opt.ak_qname, sizeof ctx->qname, len);
-        }
-        memcpy(ctx->qname, buf, len);
-        ctx->qname_len = len;
-        free(buf);
     }
 
     /* golden（05 §2.5）: 既知の正常状態で取った reply.xml。certificate-name と unsigned-pcr-values だけを読む */
@@ -1394,7 +1352,7 @@ result_of(const rats_verify_ctx *ctx)
             skipped = 1;
         }
     }
-    /* golden や qualified name を与えず、検査が行えなかったときは PASS にしない（05 §5.4） */
+    /* golden を与えず、検査が行えなかったときは PASS にしない（05 §5.4） */
     return skipped ? "INCOMPLETE" : "PASS";
 }
 
@@ -1483,7 +1441,7 @@ static void
 usage(FILE *out)
 {
     fprintf(out,
-        "usage: %s --reply REPLY.xml --nonce NONCE.bin --ak AK.pem [--ak-qname AK.qname]\n"
+        "usage: %s --reply REPLY.xml --nonce NONCE.bin --ak AK.pem\n"
         "       [--golden GOLDEN.xml] [--dump DIR]\n"
         "\n"
         "Verify a tpm20-challenge-response-attestation reply (RFC 9684) against the nonce that was sent,\n"
@@ -1492,7 +1450,6 @@ usage(FILE *out)
         "  --reply     reply.xml from netopeer2-cli --out (rpc-reply envelope optional)\n"
         "  --nonce     nonce.bin written by make_challenge.sh (1..64 bytes)\n"
         "  --ak        AK public key, PEM SubjectPublicKeyInfo (enroll/ak-cert-0.pem)\n"
-        "  --ak-qname  AK qualified name, raw bytes (enroll/ak-cert-0.qname); check 8 is skipped without it\n"
         "  --golden    reference values: a reply.xml captured in a known-good state (ref-values/golden.xml);\n"
         "              check 6 is skipped without it (no PASS)\n"
         "  --dump DIR  write quote.msg, quote.sig and pcrs.bin for tpm2_checkquote (§5.3)\n"
@@ -1508,7 +1465,6 @@ main(int argc, char **argv)
         { "reply",    required_argument, NULL, 'r' },
         { "nonce",    required_argument, NULL, 'n' },
         { "ak",       required_argument, NULL, 'a' },
-        { "ak-qname", required_argument, NULL, 'q' },
         { "golden",   required_argument, NULL, 'g' },
         { "dump",     required_argument, NULL, 'd' },
         { "help",     no_argument,       NULL, 'h' },
@@ -1520,12 +1476,11 @@ main(int argc, char **argv)
     char err[512], cmd[8192];
     int c, rc;
 
-    while ((c = getopt_long(argc, argv, "r:n:a:q:g:d:h", longopts, NULL)) != -1) {
+    while ((c = getopt_long(argc, argv, "r:n:a:g:d:h", longopts, NULL)) != -1) {
         switch (c) {
         case 'r': ctx->opt.reply = optarg; break;
         case 'n': ctx->opt.nonce = optarg; break;
         case 'a': ctx->opt.ak = optarg; break;
-        case 'q': ctx->opt.ak_qname = optarg; break;
         case 'g': ctx->opt.golden = optarg; break;
         case 'd': ctx->opt.dump = optarg; break;
         case 'h': usage(stdout); return EXIT_PASS;
@@ -1552,7 +1507,6 @@ main(int argc, char **argv)
     check_pcr_digest(ctx);
     check_golden(ctx);
     check_clock(ctx);
-    check_qualified_signer(ctx);
 
     result = result_of(ctx);
     if (ctx->opt.dump) {

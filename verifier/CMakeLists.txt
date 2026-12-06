@@ -1,5 +1,5 @@
 # rats-verify: tpm20-challenge-response-attestation の応答を検証する Verifier（host 側）。
-# design: doc/design/05_challenge_response.md §5.2（検査 1〜8）、§5.3（--dump）
+# design: doc/design/05_challenge_response.md §5.2（検査 1〜7）、§5.3（--dump）
 #
 # ルートの CMakeLists.txt から add_subdirectory(verifier) で入る。
 # 実行ファイルは build ディレクトリの直下、作業ディレクトリ（enroll/ など）は <build>/verifier/ に置く。

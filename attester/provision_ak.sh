@@ -28,6 +28,6 @@ if ! is_persistent "$AK"; then
 fi
 
 tpm2_readpublic -c "$AK" -f tss -o "$OUT/ak.pub" > /dev/null
-tpm2_readpublic -c "$AK" -f pem -o "$OUT/ak-cert-0.pem" -q "$OUT/ak-cert-0.qname" > /dev/null
+tpm2_readpublic -c "$AK" -f pem -o "$OUT/ak-cert-0.pem" > /dev/null
 
 echo "files written to $OUT"

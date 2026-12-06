@@ -5,7 +5,7 @@ Verifier の役割（RFC 9334）を host で担う。設計は [doc/design/05_ch
 | パス | 内容 |
 |---|---|
 | `src/make_challenge.sh` | nonce（32 バイト、CSPRNG）を作り、`templates/challenge.xml.tmpl` から `challenge.xml` を作る。cmake の構成時に作業ディレクトリへコピーされ、そこで実行する |
-| `src/rats-verify.c` | C の Verifier。応答（`reply.xml`）の検査 1〜8（§5.2）と `--dump`（§5.3）。結果は検査ごとに 1 行のテキスト。終了コード 0 = PASS、1 = FAIL / INCOMPLETE、2 = 入力の誤り |
+| `src/rats-verify.c` | C の Verifier。応答（`reply.xml`）の検査 1〜7（§5.2）と `--dump`（§5.3）。結果は検査ごとに 1 行のテキスト。終了コード 0 = PASS、1 = FAIL / INCOMPLETE、2 = 入力の誤り |
 | `CMakeLists.txt` | `rats-verify` のビルドと、作業ディレクトリの作成。ルートの CMake から入るほか、このディレクトリだけでも構成できる |
 | `templates/challenge.xml.tmpl` | RPC の要素だけを書いた challenge。`@NONCE_B64@` を置き換えて使う。作業ディレクトリへコピーされる |
 
@@ -16,7 +16,7 @@ cmake の構成時（`cmake ..`）に作られる。`rats-verify` は 1 つ上�
 | パス | 内容 |
 |---|---|
 | `make_challenge.sh`、`templates/` | ソースからコピーしたもの。ソースを変えると `make` でコピーし直される |
-| `enroll/` | **Endorsement**。AK の公開情報 `ak-cert-0.pem`（SubjectPublicKeyInfo の PEM）、`ak-cert-0.name`、`ak-cert-0.qname`、`ENROLLED.sha256`（§2.3） |
+| `enroll/` | **Endorsement**。AK の公開情報 `ak-cert-0.pem`（SubjectPublicKeyInfo の PEM）と `ENROLLED.sha256`（§2.3） |
 | `ref-values/` | **Reference Value**（golden）。既知の正常状態で取った `reply.xml` を `golden.xml` として置く（§2.5） |
 | `out/` | `nonce.bin`、`challenge.xml`、`reply.xml`、`--dump` の出力 |
 
@@ -45,8 +45,7 @@ netopeer2-cli                              # このディレクトリで起動�
 > disconnect
 
 ../rats-verify --reply out/reply.xml --nonce out/nonce.bin \
-    --ak enroll/ak-cert-0.pem --ak-qname enroll/ak-cert-0.qname \
-    --golden ref-values/golden.xml --dump out/
+    --ak enroll/ak-cert-0.pem --golden ref-values/golden.xml --dump out/
 ```
 
 - 送った `challenge.xml` は検証の入力にしない。nonce は `--nonce`、期待する PCR selection は golden から取る。

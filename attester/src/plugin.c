@@ -302,8 +302,6 @@ sr_plugin_init_cb(sr_session_ctx_t *session, void **private_data)
     bytes_to_hex(app->tpm.ak_name.name, app->tpm.ak_name.size, hex, sizeof hex);
     SRPLG_LOG_INF(RATS_PLG_NAME, "TPM 2.0 manufacturer=%s pcr-count=%" PRIu32 "; AK 0x%08" PRIx32 " name=%s",
             app->tpm.manufacturer, app->tpm.pcr_count, app->conf.ak_handle, hex);
-    bytes_to_hex(app->tpm.ak_qname.name, app->tpm.ak_qname.size, hex, sizeof hex);
-    SRPLG_LOG_INF(RATS_PLG_NAME, "AK qualified name=%s (compare with build/verifier/enroll/ak-cert-0.qname)", hex);
     for (i = 0; i < app->tpm.banks.count && i < TPM2_NUM_PCR_BANKS; i++) {
         const TPMS_PCR_SELECTION *s = &app->tpm.banks.pcrSelections[i];
         const char *id = rats_identity_from_alg(s->hash);

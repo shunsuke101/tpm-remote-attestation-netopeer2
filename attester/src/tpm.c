@@ -41,7 +41,7 @@ static int
 load_ak(rats_tpm_ctx *ctx, uint32_t ak_handle, char *errmsg, size_t errlen)
 {
     TPM2B_PUBLIC *pub = NULL;
-    TPM2B_NAME *name = NULL, *qname = NULL;
+    TPM2B_NAME *name = NULL;
     const TPMT_PUBLIC *p;
     const TPMA_OBJECT need = TPMA_OBJECT_RESTRICTED | TPMA_OBJECT_SIGN_ENCRYPT | TPMA_OBJECT_FIXEDTPM;
     TSS2_RC rc;
@@ -55,7 +55,7 @@ load_ak(rats_tpm_ctx *ctx, uint32_t ak_handle, char *errmsg, size_t errlen)
         return fail_rc(errmsg, errlen, what, rc);
     }
 
-    rc = Esys_ReadPublic(ctx->esys_ctx, ctx->ak, ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE, &pub, &name, &qname);
+    rc = Esys_ReadPublic(ctx->esys_ctx, ctx->ak, ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE, &pub, &name, NULL);
     if (rc) {
         return fail_rc(errmsg, errlen, "Esys_ReadPublic(AK)", rc);
     }
@@ -74,13 +74,11 @@ load_ak(rats_tpm_ctx *ctx, uint32_t ak_handle, char *errmsg, size_t errlen)
 
     ctx->sig_hash = p->parameters.eccDetail.scheme.details.ecdsa.hashAlg;
     ctx->ak_name = *name;
-    ctx->ak_qname = *qname;
     ret = 0;
 
 cleanup:
     Esys_Free(pub);
     Esys_Free(name);
-    Esys_Free(qname);
     return ret;
 }
 

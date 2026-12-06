@@ -26,7 +26,6 @@ struct rats_tpm_ctx {
     ESYS_CONTEXT *esys_ctx;
     ESYS_TR ak;                 /* Esys_TR_FromTPMPublic(ak_handle) */
     TPM2B_NAME ak_name;         /* 起動時に hex でログに出し、登録済みの値と照合できるようにする */
-    TPM2B_NAME ak_qname;        /* TPMS_ATTEST.qualifiedSigner と同じもの（Verifier の検査 8） */
     TPM2_ALG_ID sig_hash;       /* AK の署名方式のハッシュ（ECDSA/SHA-256 なら TPM2_ALG_SHA256）。pcrDigest の再計算に使う */
     uint32_t pcr_count;         /* TPM2_PT_PCR_COUNT。PCR 番号の上限と sizeofSelect（(pcr_count + 7) / 8）に使う */
     char manufacturer[5];       /* TPM2_PT_MANUFACTURER の 4 文字 + NUL（swtpm/libtpms なら "IBM"） */

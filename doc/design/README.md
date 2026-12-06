@@ -3,7 +3,7 @@
 - 作成日: 2026-10-05
 - 更新日: 2026-10-14
 - 対象: `~/github/tpm-remote-attestation-netopeer2`（host: WSL2 Ubuntu 24.04 x86_64、guest: QEMU riscv64 Ubuntu 24.04.4）
-- 状態: ①〜④ 完了。⑤ は attester（`attester/src/rats-attester.so`）と Verifier（`verifier/src/rats-verify.c`）を実装済み。host の netopeer2-cli から quote が返り、`rats-verify` で検査 1〜5、7、8 が通った（2026-10-14、テスト N-1）。golden は未作成なので結果は INCOMPLETE
+- 状態: ①〜④ 完了。⑤ は attester（`attester/src/rats-attester.so`）と Verifier（`verifier/src/rats-verify.c`）を実装済み。host の netopeer2-cli から quote が返り、`rats-verify` で検査 1〜5、7 が通った（2026-10-14、テスト N-1）。golden は未作成なので結果は INCOMPLETE
 
 ## 1. 目的
 
@@ -198,7 +198,7 @@ tpm-remote-attestation-netopeer2/
 ├── verifier/                     # host 側（05）
 │   ├── README.md                 # 使い方
 │   ├── CMakeLists.txt            # add_executable(rats-verify) → build/rats-verify。作業ディレクトリ build/verifier/ を作る
-│   ├── src/                      # make_challenge.sh、rats-verify.c（C の Verifier。検査 1〜8 と --dump）
+│   ├── src/                      # make_challenge.sh、rats-verify.c（C の Verifier。検査 1〜7 と --dump）
 │   └── templates/challenge.xml.tmpl
 └── tests/
     ├── README.md                 # テスト計画（05 §6）への参照と記録の置き方
@@ -217,7 +217,7 @@ build/
 └── verifier/                     # Verifier の作業ディレクトリ（host。05 §5.1）。cmake .. の時点でできる
     ├── make_challenge.sh         # ソースからコピー（05 §4.2）
     ├── templates/challenge.xml.tmpl
-    ├── enroll/                   # AK の公開情報 ak-cert-0.{pem,name,qname}（05 §2.3）
+    ├── enroll/                   # AK の公開情報 ak-cert-0.pem（05 §2.3）
     ├── ref-values/               # Reference Value（golden）。golden.xml（05 §2.5）
     └── out/                      # nonce.bin、challenge.xml、reply.xml、--dump の出力
 ```
