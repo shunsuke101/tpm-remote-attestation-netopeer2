@@ -27,8 +27,8 @@ set(RATS_ATTESTER_CONF "/etc/rats-attester.conf" CACHE STRING "Path of the rats-
 target_compile_definitions(rats-attester PRIVATE _GNU_SOURCE RATS_ATTESTER_CONF="${RATS_ATTESTER_CONF}")
 
 # provision_ak.sh is run by the ubuntu user without sudo (it only needs /dev/tpmrm0, group tss), so it is not installed
-# into the system: cmake copies it (with its permissions) to the top of the build tree, and make copies it again when it
-# changes. It writes the AK public parts to build/keys/
+# into the system: cmake copies it (with its permissions) to <build>/attester/, and make copies it again when it
+# changes. It writes the AK public parts to <build>/attester/keys/
 configure_file(provision_ak.sh "${RATS_ATTESTER_WORK_DIR}/provision_ak.sh" COPYONLY)
 
 #

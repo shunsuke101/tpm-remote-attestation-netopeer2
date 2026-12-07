@@ -58,7 +58,7 @@ sudo systemctl restart netopeer2-server sysrepo-plugind
 - u-boot の EFI TCG2 が作った event log が、Linux の `binary_bios_measurements` に引き継がれているかを guest で確認する。
   引き継がれていなければ、u-boot から Linux への event log の受け渡しを調べる必要がある。
 - PCR 8〜9 は GRUB によるものとみられる。GRUB の event が event log に含まれるかを確認する。
-- IMA は、既存の `run_qemu_ima.sh` と IMA 用のイメージを使う。PCR 10 を `tpm20-pcr-bank` に追加する（2026-10-22 に追加済み。challenge の例も PCR 0〜10 を要求する）。
+- IMA は、`run_qemu_ima.sh`（2026-11-06 に bin リポジトリから削除された。git の履歴にある）と IMA 用のイメージを使う。PCR 10 を `tpm20-pcr-bank` に追加する（2026-10-22 に追加済み。challenge の例も PCR 0〜10 を要求する）。
 - event log は大きくなる。`log-selector` の `last-index-number` と `log-entry-quantity` で分割して取得する。
   Verifier は前回の位置を覚えておき、差分だけを取る。
 - Verifier に replay を実装する。bank ごとに初期値（通常は 0。PCR 0 は locality の影響を受ける場合がある）から extend を順にやり直し、
@@ -80,7 +80,7 @@ sudo systemctl restart netopeer2-server sysrepo-plugind
 - `provision_ak.sh` は EK を永続化せず、EK の公開情報も書き出さない（[05](05_challenge_response.md) §2.1）。
   Attester は `tpm2_createek -c <ek.ctx> -G ecc -u <ek.pub>` で AK の親と同じ EK を再生成し、公開鍵を Verifier に渡し、`tpm2_activatecredential` に `ek.ctx` を使う。
 - EK が正当な TPM のものであることを示すには、EK 証明書が必要。swtpm は `swtpm_setup --create-ek-cert` に自前の CA を指定すると、EK 証明書を作れる。
-  ただし、`bin/tpm_emulator.sh` は今のところ swtpm_setup を使っていない。
+  ただし、`bin/boot_qemu/tpm-emulator.sh` は今のところ swtpm_setup を使っていない。
 - RFC 9684 の YANG には、credential activation の RPC が無い。独自の RPC を定義する（別モジュールで augment するなど）か、SSH 経由のスクリプトで行う。
 - RFC 9683 §2.2 が想定する IAK / IDevID の証明書（製造者の発行するもの）は、swtpm では作れない。
   研究用の CA で代用し、`certificate/type` を `initial-attestation-certificate` にする。

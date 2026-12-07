@@ -194,8 +194,8 @@ sysrepo を使うプロセスが異常終了すると、`/dev/shm/sr_*` にロ�
 guest の再起動とは別に、host 側の起動順は従来どおり。
 
 ```bash
-~/github/bin/tpm_emulator.sh            # swtpm（QEMU より先）
-~/github/bin/run_qemu_measuredboot.sh   # QEMU（hostfwd の追加は 03 を参照）
+~/github/bin/boot_qemu/tpm-emulator.sh            # swtpm（QEMU より先）
+~/github/bin/boot_qemu/run-qemu-measuredboot.sh   # QEMU（hostfwd の追加は 03 を参照）
 ```
 
 swtpm が動いていないと QEMU が起動しないか、`/dev/tpmrm0` が現れず sysrepo-plugind が起動しない（drop-in の `Requires=dev-tpmrm0.device`）。

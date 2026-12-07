@@ -1,9 +1,11 @@
 # NETCONF / RFC 9684 による Challenge-Response Remote Attestation 設計
 
 - 作成日: 2026-10-05
-- 更新日: 2026-10-14
+- 更新日: 2026-12-07
 - 対象: `~/github/tpm-remote-attestation-netopeer2`（host: WSL2 Ubuntu 24.04 x86_64、guest: QEMU riscv64 Ubuntu 24.04.4）
-- 状態: ①〜④ 完了。⑤ は attester（`attester/src/rats-attester.so`）と Verifier（`verifier/src/rats-verify.c`）を実装済み。host の netopeer2-cli から quote が返り、`rats-verify` で検査 1〜5、7 が通った（2026-10-14、テスト N-1）。golden は未作成なので結果は INCOMPLETE
+- 状態: ①〜④ 完了。⑤ は attester（`attester/src/rats-attester.so`）と Verifier（`verifier/src/rats-verify.c`）を実装済み。host の netopeer2-cli から quote が返る（2026-10-14、テスト N-1）。
+  2026-12-07 に golden（`build/verifier/ref-values/golden.xml`）を作り、`rats-verify` が 7 項目とも ok で PASS になった（golden と同じ応答で検証した結果）。
+  新しい nonce の応答による N-1、N-2〜N-6、guest 側の操作が要る異常系（[05](05_challenge_response.md) §6）は未実施
 
 ## 1. 目的
 
@@ -26,7 +28,7 @@ RFC 9684 の YANG モジュール `ietf-tpm-remote-attestation` に定義され�
 |                               │ NETCONF over SSH (RFC 6241 / RFC 6242)                   |
 |                       localhost:8300                                                     |
 |                               │                                                          |
-|  swtpm (bin/tpm_emulator.sh)  │        QEMU (bin/run_qemu_measuredboot.sh)               |
+|  swtpm (tpm-emulator.sh)      │        QEMU (run-qemu-measuredboot.sh)                   |
 |   /tmp/emulated_tpm/swtpm-sock◄─────── -chardev socket / -tpmdev emulator                |
 |                               │        -netdev user,hostfwd=tcp::8300-:830               |
 +-------------------------------│----------------------------------------------------------+
@@ -80,9 +82,9 @@ RFC 9684 の YANG モジュール `ietf-tpm-remote-attestation` に定義され�
 | リポジトリ | host: `~/github/tpm-remote-attestation-netopeer2/`、guest: `~/tpm-remote-attestation-netopeer2/`（§9） |
 | Attester の実装 | sysrepo-plugind の plugin `rats-attester.so`（`/usr/local/lib/sysrepo-plugind/plugins/`） |
 | Attester の設定 | `/etc/rats-attester.conf` |
-| Verifier の実装 | C の `rats-verify`（`verifier/src/rats-verify.c`。host でビルドし、作業ディレクトリ `build/verifier/` から `../rats-verify` を実行する。[05](05_challenge_response.md) §5.2） |
+| Verifier の実装 | C の `rats-verify`（`verifier/src/rats-verify.c`。host でビルドすると作業ディレクトリ `build/verifier/` にでき、そこで `./rats-verify` として実行する。[05](05_challenge_response.md) §5.2） |
 | Verifier のファイル | 作業ディレクトリ `build/verifier/`（cmake の構成時にできる。[05](05_challenge_response.md) §5.1）の `enroll/`（AK の公開情報）、`ref-values/golden.xml`（golden。既知の正常状態で取った reply.xml）、`out/`（nonce、challenge、reply）。`build/` を消すと一緒に消える |
-| AK の公開情報 | guest の `~/tpm-remote-attestation-netopeer2/build/keys/`（cmake の構成時にコピーされる `build/provision_ak.sh` を sudo なしで実行して書き出す。[05](05_challenge_response.md) §2.2） |
+| AK の公開情報 | guest の `~/tpm-remote-attestation-netopeer2/build/attester/keys/`（cmake の構成時にコピーされる `build/attester/provision_ak.sh` を sudo なしで実行して書き出す。[05](05_challenge_response.md) §2.2） |
 | guest の NETCONF ポート | 830（netopeer2 の既定。`merge_config.sh` はポートを指定せず、ietf-netconf-server の既定値 830 が使われる） |
 | host から見たポート | `localhost:8300`（QEMU の `hostfwd=tcp::8300-:830`） |
 | SSH（既存） | `localhost:2222` → guest:22（`ssh -p 2222 ubuntu@localhost`） |
@@ -127,7 +129,7 @@ guest にも同じ commit を入れる（[01](01_build_netconf_stack.md) §3）�
 | 〜2026-09 | SSH ユーザー証明書の拡張に quote、sig、nonce を入れる（`bin/create_quote_certificate.sh`、`openssh-portable/auth-options.c` の `verify()`） | ssh クライアント側 | 実装済み |
 | 2026-09-17 | 役割を反転し、sshd を Attester にする。EXT_INFO で Evidence を送る案 | sshd | 設計のみ |
 | 2026-09-18 | connection 層の独自 subsystem を採用。NETCONF はコストが高いとして見送った（`~/.claude/plans/ssh-attestation-ssh-transport-protocol-elegant-truffle.md`） | sshd | 設計のみ |
-| **2026-10-05（本設計）** | **NETCONF + RFC 9684 の YANG で行う** | **netopeer2-server + sysrepo-plugind（guest）** | **①〜④ 完了、⑤ は attester と Verifier を実装済み（N-1 が通った。golden は未作成）** |
+| **2026-10-05（本設計）** | **NETCONF + RFC 9684 の YANG で行う** | **netopeer2-server + sysrepo-plugind（guest）** | **①〜④ 完了、⑤ は attester と Verifier を実装済み（golden を作り PASS を確認した。テスト計画の多くは未実施）** |
 
 ### 7.2 NETCONF にする理由
 
@@ -155,15 +157,16 @@ guest にも同じ commit を入れる（[01](01_build_netconf_stack.md) §3）�
 
 | 項目 | 内容 |
 |---|---|
-| swtpm の起動 | `~/github/bin/tpm_emulator.sh`（状態とソケットは `/tmp/emulated_tpm`） |
-| QEMU の起動 | `~/github/bin/run_qemu_measuredboot.sh`（メモにある `run_qemu_measureboot.sh` は、実際にはこのファイル名） |
+| swtpm の起動 | `~/github/bin/boot_qemu/tpm-emulator.sh`（状態は `~/mytpm/state`、ソケットは `/tmp/emulated_tpm/swtpm-sock`。状態の置き場所は [05](05_challenge_response.md) §2.4） |
+| QEMU の起動 | `~/github/bin/boot_qemu/run-qemu-measuredboot.sh`（hostfwd は 2222→22 と 8300→830） |
+| bin のスクリプト名 | 2026-11-06 に bin リポジトリで移動・改名した。旧名は `tpm_emulator.sh`、`run_qemu_measuredboot.sh`、`libnetconf2_need_package.sh` など（`~/github/bin` の直下にあった） |
 | guest へのログイン | `ssh -p 2222 ubuntu@localhost` |
 | QEMU | `~/qemu/build/qemu-system-riscv64`（11.0.50。`-machine virt -m 4G -smp 2`） |
 | u-boot | v2025.10。`CONFIG_EFI_TCG2_PROTOCOL=y`。PCR 0、1、2、4、5、7 を extend し、separator は PCR 0〜7 に入る。PCR 8〜9 は GRUB によるものとみられる |
 | host の TPM ライブラリ | libtss2 4.0.1（esys、mu、rc、tctildr）、swtpm 0.7.3、tpm2-tools 5.6（apt。PCR を 8 個以上選ぶと tpm2_checkquote が失敗する。[05](05_challenge_response.md) §5.3）。ソースは `~/github/tpm2-tools`（5.8-rc1） |
 | host の Verifier のライブラリ | expat 2.6.1、OpenSSL 3.0.13（libcrypto）、tss2-mu 4.0.1 |
 | guest の TPM ツール | tpm2-tools（`bin/create_quote_certificate.sh` で使っていた） |
-| 依存パッケージのスクリプト | `~/github/bin/libnetconf2_need_package.sh`（libyang と libnetconf2 のビルドに必要なもの） |
+| 依存パッケージのスクリプト | `~/github/bin/rfc9684-remote-attestation/netopeer2_need_pakage.sh`（libyang と libnetconf2 のビルドに必要なものと、`libsystemd-dev`、`libtss2-dev`、`tpm2-tools`。旧名 `libnetconf2_need_package.sh`） |
 | RFC | `doc/` に RFC 6241、6242、7950、9334、9683、9684 の PDF がある |
 
 ## 9. リポジトリの構成
@@ -194,10 +197,10 @@ tpm-remote-attestation-netopeer2/
 │   ├── systemd/sysrepo-plugind.service.d/10-rats-attester.conf   # drop-in（02 §3）
 │   ├── scripts/                  # install_yang.sh、install_config.sh（04 §4/§5/§7.3）
 │   ├── rats-attester.conf        # 05 §3.3
-│   └── provision_ak.sh           # 05 §2.2。cmake の構成時に build/ にコピーされ、build/keys/ に公開情報を書き出す
+│   └── provision_ak.sh           # 05 §2.2。cmake の構成時に build/attester/ にコピーされ、build/attester/keys/ に公開情報を書き出す
 ├── verifier/                     # host 側（05）
 │   ├── README.md                 # 使い方
-│   ├── CMakeLists.txt            # add_executable(rats-verify) → build/rats-verify。作業ディレクトリ build/verifier/ を作る
+│   ├── CMakeLists.txt            # add_executable(rats-verify) → build/verifier/rats-verify。作業ディレクトリ build/verifier/ を作る
 │   ├── src/                      # make_challenge.sh、rats-verify.c（C の Verifier。検査 1〜7 と --dump）
 │   └── templates/challenge.xml.tmpl
 └── tests/
@@ -210,11 +213,13 @@ tpm-remote-attestation-netopeer2/
 
 ```
 build/
-├── provision_ak.sh               # cmake .. の時点でソースからコピーされる（guest で実行する。05 §2.2）
-├── keys/                         # provision_ak.sh の出力（guest。05 §2.2）
-├── rats-attester.so              # make でできる。sudo make install で plugin のディレクトリに入る（05 §3.8）
-├── rats-verify                   # make でできる（host。05 §5.2）
+├── attester/                     # Attester（guest で使う）
+│   ├── provision_ak.sh           # cmake .. の時点でソースからコピーされる（guest で実行する。05 §2.2）
+│   ├── keys/                     # provision_ak.sh の出力。ak.pub、ak-cert-0.pem（guest。05 §2.2）
+│   └── rats-attester.so          # make でできる。sudo make install で plugin のディレクトリに入る（05 §3.8）
+├── install_manifest.txt          # sudo make install で入れたファイルの一覧（sudo make uninstall が使う）
 └── verifier/                     # Verifier の作業ディレクトリ（host。05 §5.1）。cmake .. の時点でできる
+    ├── rats-verify               # make でできる（05 §5.2）
     ├── make_challenge.sh         # ソースからコピー（05 §4.2）
     ├── templates/challenge.xml.tmpl
     ├── enroll/                   # AK の公開情報 ak-cert-0.pem（05 §2.3）
@@ -227,21 +232,27 @@ RATS の用語では、`ref-values/` が Reference Value（Reference Value Provi
 
 ### 9.1 guest への配置
 
-host のリポジトリを tar にまとめて送る（[01](01_build_netconf_stack.md) §3 と同じ方法）。host の `build/` と `verifier/build/` は x86_64 用で、CMake のキャッシュに host のパスが入っているので送らない。
-`.git` は送るので、guest でも commit を確認できる。
+guest で GitHub から clone する（リポジトリは public なので、認証は要らない）。2026-12-07 からこの方法にしている。
+
+```bash
+# guest
+git clone https://github.com/shunsuke101/tpm-remote-attestation-netopeer2.git ~/tpm-remote-attestation-netopeer2
+git -C ~/tpm-remote-attestation-netopeer2 log -1 --oneline
+```
+
+push していない変更を試すときや、guest から GitHub に出られないときは、host のリポジトリを tar にまとめて送る（[01](01_build_netconf_stack.md) §3 と同じ方法）。
+host の `build/` は x86_64 用で、CMake のキャッシュに host のパスが入っているので送らない。`.git` は送るので、guest でも commit を確認できる。
 
 ```bash
 # host
-tar czf /tmp/tra-netopeer2.tgz -C ~/github --exclude='tpm-remote-attestation-netopeer2/build' \
-    --exclude='tpm-remote-attestation-netopeer2/verifier/build' tpm-remote-attestation-netopeer2
+tar czf /tmp/tra-netopeer2.tgz -C ~/github --exclude='tpm-remote-attestation-netopeer2/build' tpm-remote-attestation-netopeer2
 scp -P 2222 /tmp/tra-netopeer2.tgz ubuntu@localhost:~
 
 # guest
 tar xzf ~/tra-netopeer2.tgz -C ~
-git -C ~/tpm-remote-attestation-netopeer2 log -1 --oneline
 ```
 
-guest でのビルドとインストールは [05](05_challenge_response.md) §3.8、YANG と設定の導入は [04](04_rfc9684_yang.md) §4、§5、§7.3。
+guest でのビルドとインストールは [05](05_challenge_response.md) §3.8。`sudo make install` は YANG、初期設定、NACM も入れる（[04](04_rfc9684_yang.md) §4、§5、§7.3 のスクリプトを実行する）。
 
 ## 10. 用語
 

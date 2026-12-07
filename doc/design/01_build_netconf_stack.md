@@ -26,7 +26,8 @@
 
 ### 2.1 共通（guest と host）
 
-既存の `~/github/bin/libnetconf2_need_package.sh` を使う。中身は次のとおり。
+既存の `~/github/bin/rfc9684-remote-attestation/netopeer2_need_pakage.sh` を使う（旧名 `~/github/bin/libnetconf2_need_package.sh`。
+2026-10-14 に改名し、§2.2 の `libsystemd-dev`、`libtss2-dev`、`tpm2-tools` も入れるようにした。2026-11-06 に今の場所へ移した）。共通の部分は次のとおり。
 
 ```
 build-essential cmake git pkg-config libcrypt-dev libssh-dev libssl-dev
@@ -47,14 +48,14 @@ Ubuntu 24.04 の libssh は 0.10 系、OpenSSL は 3.0 系なので、条件を�
 | `libsystemd-dev` | 必須 | 不要 | netopeer2 は libsystemd が見つかったときだけ `netopeer2-server.service`（Type=notify）を生成してインストールする（[02](02_netopeer2_systemd.md)） |
 | `libtss2-dev` | 必須 | 必須 | `rats-attester.so`（リポジトリの `attester/`）が tss2-esys、tss2-mu、tss2-tctildr、tss2-rc を使う。libcrypto（`libssl-dev`。§2.1 の共通の依存に含まれる）も使う。host では `rats-verify`（`verifier/`）が tss2-mu で TPM の構造体を unmarshal する |
 | `tpm2-tools` | 必須 | 必須 | guest では AK の準備に、host では `tpm2_checkquote` による二重確認に使う（[05](05_challenge_response.md)） |
-| `libexpat1-dev` | 不要 | 必須 | `rats-verify`（C の Verifier。[05](05_challenge_response.md) §5.2）が reply.xml と golden（正常時の reply.xml）の XML を読む。無ければ CMake は `BUILD_VERIFIER` を OFF にして attester だけを構成する |
+| `libexpat1-dev` | 不要 | 必須 | `rats-verify`（C の Verifier。[05](05_challenge_response.md) §5.2）が reply.xml と golden（正常時の reply.xml）の XML を読む。`BUILD_VERIFIER` は既定で ON なので、無いと cmake がエラーで止まる。guest に入れないときは `-DBUILD_VERIFIER=OFF` を付けて attester だけを構成する |
 | `pipx`（xym、pyang） | 不要 | 必須 | RFC から YANG を抽出して検証する（[04](04_rfc9684_yang.md)） |
 
 guest で実行する例:
 
 ```bash
 # guest（ubuntu ユーザー）
-bash ~/libnetconf2_need_package.sh          # host から scp で持ってくる（§3）
+bash ~/netopeer2_need_pakage.sh             # host から scp で持ってくる（§3）
 sudo apt install -y libsystemd-dev libtss2-dev tpm2-tools
 ```
 
@@ -62,7 +63,7 @@ host で実行する例:
 
 ```bash
 # host
-bash ~/github/bin/libnetconf2_need_package.sh
+bash ~/github/bin/rfc9684-remote-attestation/netopeer2_need_pakage.sh
 sudo apt install -y tpm2-tools libtss2-dev libexpat1-dev pipx
 pipx install xym && pipx install pyang
 ```
@@ -75,7 +76,7 @@ host の clone を tar にまとめて送る方法を推奨する。同じ commi
 # host
 cd ~/github
 tar czf /tmp/netconf-src.tgz --exclude='*/build' libyang libnetconf2 sysrepo Netopeer2
-scp -P 2222 /tmp/netconf-src.tgz bin/libnetconf2_need_package.sh ubuntu@localhost:~
+scp -P 2222 /tmp/netconf-src.tgz bin/rfc9684-remote-attestation/netopeer2_need_pakage.sh ubuntu@localhost:~
 
 # guest
 mkdir -p ~/github
@@ -170,11 +171,11 @@ sudo cp /usr/local/etc/pam.d/netopeer2.conf /etc/pam.d/netopeer2.conf
 ### 4.5 ビルド時間を短くする
 
 RISC-V は TCG でエミュレーションされるので、ビルドが遅い。host は 12 コアあるので、ビルドの間だけ QEMU の `-smp` を増やすとよい。
-`bin/run_qemu_measuredboot.sh` を直接書き換えず、コピーして使う。
+`bin/boot_qemu/run-qemu-measuredboot.sh` を直接書き換えず、コピーして使う。
 
 ```bash
 # host: ビルド用にコピーして -smp を変える（メモリは 4G のまま）
-sed 's/-smp 2/-smp 8/' ~/github/bin/run_qemu_measuredboot.sh > ~/github/bin/run_qemu_measuredboot_build.sh
+sed 's/-smp 2/-smp 8/' ~/github/bin/boot_qemu/run-qemu-measuredboot.sh > ~/github/bin/boot_qemu/run-qemu-measuredboot-build.sh
 ```
 
 `make -j"$(nproc)"` は guest の CPU 数に従う。メモリが足りなくなったら `-j4` に下げる。

@@ -15,8 +15,8 @@ host: netopeer2-cli ──TCP──► localhost:8300 ──(QEMU slirp hostfwd)
 
 ## 2. QEMU の起動スクリプトに hostfwd を追加する
 
-既存の `bin/run_qemu_measuredboot.sh` の `-netdev` に `hostfwd=tcp::8300-:830` を足す。
-本設計の段階では変更しない。実装時に適用する。
+既存の `bin/boot_qemu/run-qemu-measuredboot.sh`（旧名 `bin/run_qemu_measuredboot.sh`）の `-netdev` に `hostfwd=tcp::8300-:830` を足す。
+適用済み。今のスクリプトでは `hostfwd=tcp::2222-:22,hostfwd=::8300-:830` になっている（プロトコルを省くと tcp になる）。
 
 ```diff
  $INSTALL/qemu-system-riscv64 \
@@ -28,12 +28,12 @@ host: netopeer2-cli ──TCP──► localhost:8300 ──(QEMU slirp hostfwd)
    -device virtio-net-device,netdev=net0 \
 ```
 
-- `run_qemu_tpm.sh` や `run_qemu_ima.sh` も使うなら、同じ変更を入れる。
+- `bin/boot_qemu/run-qemu-tpm.sh` も使うなら、同じ変更を入れる（まだ入れていない）。`run_qemu_ima.sh` は 2026-11-06 に bin リポジトリから削除された。
 - 起動の手順は今までと変わらない。
 
 ```bash
-~/github/bin/tpm_emulator.sh
-~/github/bin/run_qemu_measuredboot.sh
+~/github/bin/boot_qemu/tpm-emulator.sh
+~/github/bin/boot_qemu/run-qemu-measuredboot.sh
 ssh -p 2222 ubuntu@localhost        # 既存の SSH（guest の作業用）
 ```
 

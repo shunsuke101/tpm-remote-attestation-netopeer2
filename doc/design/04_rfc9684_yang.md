@@ -115,6 +115,7 @@ pyang --ietf -p . -p ~/github/libnetconf2/modules ietf-tpm-remote-attestation@20
 
 リポジトリを [README](README.md) §9.1 の方法で guest の `~/tpm-remote-attestation-netopeer2/` に置いてから、`attester/scripts/install_yang.sh` を実行する。
 登録済みのモジュールは飛ばすので、何度実行してもよい。
+2026-11-24 からは、guest の `sudo make install`（[05](05_challenge_response.md) §3.8）が、このスクリプトと §5 の `install_config.sh` も実行する。手で実行するのは、入れ直すときなど。
 
 ```bash
 # guest

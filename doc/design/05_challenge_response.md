@@ -64,12 +64,12 @@ EK を永続化しない理由:
 
 ### 2.2 `provision_ak.sh`
 
-`attester/provision_ak.sh`。cmake の構成時（`cmake ..`。§3.8）に **build ディレクトリの直下**（`build/provision_ak.sh`）にコピーされる
-（`configure_file`。元のファイルを変えると、次の `make` でコピーし直される）。システムには入れない。**sudo を付けずに** `ubuntu` ユーザーで実行し、公開情報を `build/keys/` に書き出す。何度実行しても同じ状態になる。
+`attester/provision_ak.sh`。cmake の構成時（`cmake ..`。§3.8）に `build/attester/provision_ak.sh` にコピーされる
+（`configure_file`。元のファイルを変えると、次の `make` でコピーし直される）。システムには入れない。**sudo を付けずに** `ubuntu` ユーザーで実行し、公開情報をスクリプトの隣の `keys/`（`build/attester/keys/`）に書き出す。何度実行しても同じ状態になる。
 
 ```bash
 # guest（ubuntu ユーザー）
-cd ~/tpm-remote-attestation-netopeer2/build
+cd ~/tpm-remote-attestation-netopeer2/build/attester
 ./provision_ak.sh                 # 出力先を変えるときは ./provision_ak.sh <OUT_DIR>
 ```
 
@@ -98,7 +98,7 @@ tpm2_readpublic -c 0x81010002 -f tss -o keys/ak.pub
 tpm2_readpublic -c 0x81010002 -f pem -o keys/ak-cert-0.pem
 ```
 
-`build/keys/` に書き出すもの:
+`build/attester/keys/` に書き出すもの:
 
 | ファイル | 内容 | 使い道 |
 |---|---|---|
@@ -107,7 +107,7 @@ tpm2_readpublic -c 0x81010002 -f pem -o keys/ak-cert-0.pem
 
 - 鍵の本体（秘密鍵）は TPM の中にあり、外には出ない。書き出すのは公開部分だけ。
 - `ak-cert-0.pem` は X.509 証明書ではない。ファイル名は certificate-name（`ak-cert-0`）に合わせた。
-- `build/` は git の管理外（`.gitignore`）なので、`build/keys/` も commit されない。`build/` を消すと公開情報も消えるが、
+- `build/` は git の管理外（`.gitignore`）なので、`build/attester/keys/` も commit されない。`build/` を消すと公開情報も消えるが、
   AK は TPM の永続ハンドルに残っているので、`./provision_ak.sh` を実行し直せば同じ内容が書き出される。
 
 ### 2.3 Verifier への登録（enrollment）
@@ -115,7 +115,7 @@ tpm2_readpublic -c 0x81010002 -f pem -o keys/ak-cert-0.pem
 ```bash
 # host
 cd ~/github/tpm-remote-attestation-netopeer2/build/verifier/enroll
-ssh -p 2222 ubuntu@localhost "cat tpm-remote-attestation-netopeer2/build/keys/ak-cert-0.pem" > ak-cert-0.pem
+ssh -p 2222 ubuntu@localhost "cat tpm-remote-attestation-netopeer2/build/attester/keys/ak-cert-0.pem" > ak-cert-0.pem
 sha256sum ak-cert-0.pem > ENROLLED.sha256    # 登録した日時と一緒に記録しておく
 ```
 
@@ -128,18 +128,20 @@ sha256sum ak-cert-0.pem > ENROLLED.sha256    # 登録した日時と一緒に記
 
 ### 2.4 swtpm の状態が消えるリスク
 
-`bin/tpm_emulator.sh` は、swtpm の状態（NVRAM）を `/tmp/emulated_tpm` に置いている。
+swtpm の起動スクリプト（今は `~/github/bin/boot_qemu/tpm-emulator.sh`。旧名 `bin/tpm_emulator.sh`）は、以前は swtpm の状態（NVRAM）を `/tmp/emulated_tpm` に置いていた。
 WSL を再起動して `/tmp` が消えると、AK も消える。endorsement 階層の seed も新しくなるので、再生成される EK は別の鍵になる。
 
 - 影響: AK が変わる。Verifier の署名検証が失敗し（テスト E-15）、登録し直す必要がある。
-- 対策案（実装時に判断する）: `tpm_emulator.sh` の `--tpmstate dir=` を、`${TPM_STATE_DIR:-$HOME/swtpm/state}` のような永続的なディレクトリにする。
-  ソケットは今までどおり `/tmp/emulated_tpm/swtpm-sock` に置いてよい（QEMU スクリプトはそのパスを参照している）。
+- **対策（2026-11-09 に実施）**: `tpm-emulator.sh` の `--tpmstate dir=` を `~/mytpm/state`（スクリプトの `MYTPM_DIR`）にした。WSL を再起動しても状態は残る。
+  ソケットは今までどおり `/tmp/emulated_tpm/swtpm-sock` に置く（QEMU スクリプトはそのパスを参照している）。
+  bin リポジトリでは 573c9ed（2026-11-16）で commit した。永続化した新しい状態で AK を作り直し（`provision_ak.sh`）、2026-12-07 に §2.3 の登録をやり直した。
+- `~/mytpm/state` を消したり作り直したりすれば、同じことが起きる（テスト E-15 はこの手順で行う）。
 - swtpm を起動し直しても PCR はリセットされる（電源の入れ直しに相当）。QEMU を起動するたびに measured boot がやり直されるのは想定どおり。
 - **2026-10-14 に実際に起きた。** WSL の再起動（12:45 JST）で `/tmp/emulated_tpm` が消え、swtpm が空の状態で起動した。
   その前に作った EK と AK が無くなり、sysrepo-plugind で `rats-attester` の初期化が
   `AK 0x81010002 not available (Esys_TR_FromTPMPublic): tpm:handle(1):the handle is not correct for the use`（`TPM_RC_HANDLE`）で失敗した。
   見分け方: `tpm2_getcap handles-persistent` が空になり、`tpm2_readclock` の `clock` が swtpm の起動からの経過時間と一致する（clock は状態ファイルに保存されて引き継がれる値なので、新品の TPM になったことが分かる）。
-  このときは状態の永続化はせず、`provision_ak.sh` で EK と AK を作り直し、§2.3 の登録をやり直して対処した。永続化は未実施。
+  このときは状態の永続化はせず、`provision_ak.sh` で EK と AK を作り直し、§2.3 の登録をやり直して対処した（永続化は 2026-11-09。上記）。
 
 ### 2.5 Reference Value（golden）
 
@@ -166,7 +168,7 @@ Reference Value に差し替える。それまでは、新しい形式を作ら�
 結果の記録に書く。
 
 ```bash
-../rats-verify --reply out/reply.xml --nonce out/nonce.bin --ak enroll/ak-cert-0.pem
+./rats-verify --reply out/reply.xml --nonce out/nonce.bin --ak enroll/ak-cert-0.pem
 # signature、magic_type、nonce、pcr_select、pcr_digest の行が ok で始まることを確かめる
 cp out/reply.xml ref-values/golden.xml
 ```
@@ -202,9 +204,9 @@ cp out/reply.xml ref-values/golden.xml
 | `src/rats-support-structures.c` | 状態データのコールバック（§3.7）と `rats_support_structures_subscribe()` |
 | `src/log-retrieval.c` | `operation-not-supported` を返す（実装は [06](06_future_extensions.md) §1） |
 | `rats-attester.conf` | 設定ファイル（§3.3） |
-| `provision_ak.sh` | AK の準備（§2.2）。cmake の構成時に `build/` にコピーされ、sudo なしで実行する |
+| `provision_ak.sh` | AK の準備（§2.2）。cmake の構成時に `build/attester/` にコピーされ、sudo なしで実行する |
 | `systemd/sysrepo-plugind.service.d/10-rats-attester.conf` | sysrepo-plugind の unit の drop-in（[02](02_netopeer2_systemd.md) §3） |
-| `scripts/install_yang.sh`、`scripts/install_config.sh` | YANG、初期設定、NACM の導入（[04](04_rfc9684_yang.md) §4、§5、§7.3） |
+| `scripts/install_yang.sh`、`scripts/install_config.sh` | YANG、初期設定、NACM の導入（[04](04_rfc9684_yang.md) §4、§5、§7.3）。`sudo make install` が実行する（§3.8） |
 | `CMakeLists.txt` | ビルドとインストール（§3.8） |
 
 ### 3.3 設定ファイル `/etc/rats-attester.conf`
@@ -426,11 +428,12 @@ include しないと implicit declaration の警告になる。
 | 項目 | 内容 |
 |---|---|
 | 依存の検出 | `find_package(LibYANG)`、`find_package(Sysrepo)`（`CMakeModules/` の Netopeer2 の Find モジュール）、`find_package(TSS2)`（`CMakeModules/FindTSS2.cmake`。pkg-config の tss2-esys、tss2-mu、tss2-tctildr、tss2-rc）、`find_package(OpenSSL)`（libcrypto）、`Threads` |
-| 成果物 | `add_library(rats-attester MODULE ...)` に `PREFIX ""` を付けて `rats-attester.so` を作る。`LIBRARY_OUTPUT_DIRECTORY` で build ディレクトリの直下（`build/rats-attester.so`）にできる |
+| 成果物 | `add_library(rats-attester MODULE ...)` に `PREFIX ""` を付けて `rats-attester.so` を作る。`LIBRARY_OUTPUT_DIRECTORY` で `build/attester/rats-attester.so` にできる |
 | コンパイル | `-Wall -Wextra -std=c99`、`_GNU_SOURCE`、`RATS_ATTESTER_CONF="/etc/rats-attester.conf"`。ビルドの種類の既定は Debug（`-g -O0`） |
 | `rats-attester.so` の置き場所 | sysrepo の pkg-config の変数 `SRPD_PLUGINS_PATH`（guest では `/usr/local/lib/sysrepo-plugind/plugins/`）。CMake の `-DSRPD_PLUGINS_PATH=` で変えられる |
-| その他のインストール先 | `rats-attester.conf` → `/etc/`、`install_yang.sh`・`install_config.sh` → `/usr/local/sbin/`、drop-in → `/etc/systemd/system/sysrepo-plugind.service.d/` |
-| build ディレクトリに置くもの | `cmake ..` の時点で `provision_ak.sh`（`configure_file` でコピー。§2.2）。`make` で `rats-attester.so`。Verifier も構成したときは、`rats-verify` と作業ディレクトリ `verifier/`（§5.1）も置く。どれも install はしない |
+| その他のインストール先 | `rats-attester.conf` → `/etc/`、drop-in → `/etc/systemd/system/sysrepo-plugind.service.d/`、YANG → `/usr/local/share/yang/modules/tpm-remote-attestation-netopeer2/`、`scripts/` と `config/` → `/usr/local/share/tpm-remote-attestation-netopeer2/` |
+| install のときに実行するもの | 入れた `install_yang.sh`（YANG の登録。登録済みのものは飛ばす）と `install_config.sh`（`rats-init.xml` と `nacm-rats.xml` を running と startup に入れる）を、この順に実行する（`install(CODE ...)`。2026-11-24 から）。失敗すると `make install` がエラーで止まる |
+| build ディレクトリに置くもの | `build/attester/` に、`cmake ..` の時点で `provision_ak.sh`（`configure_file` でコピー。§2.2）、`make` で `rats-attester.so`。Verifier も構成したときは、作業ディレクトリ `build/verifier/`（§5.1）に `rats-verify` なども置く。provision_ak.sh と Verifier は install しない |
 | アンインストール | build ディレクトリで `sudo make uninstall`（`install_manifest.txt` にあるファイルを消す） |
 
 guest での手順（リポジトリは [README](README.md) §9.1 の方法で `~/tpm-remote-attestation-netopeer2/` に置いておく）:
@@ -438,18 +441,19 @@ guest での手順（リポジトリは [README](README.md) §9.1 の方法で `
 ```bash
 # guest
 cd ~/tpm-remote-attestation-netopeer2 && mkdir -p build && cd build
-cmake .. && make -j"$(nproc)" && sudo make install
-./provision_ak.sh                                    # §2.2。sudo を付けない。build/keys/ に書き出す
+cmake .. && make -j"$(nproc)" && sudo make install    # YANG、初期設定、NACM も入る
+attester/provision_ak.sh                             # §2.2。sudo を付けない。build/attester/keys/ に書き出す
 sudo systemctl daemon-reload                         # drop-in を読ませる
 sudo systemctl enable --now sysrepo-plugind
+sudo systemctl restart sysrepo-plugind               # 既に動いていたときに、入れ替えた plugin を読み直させる
 journalctl -u sysrepo-plugind -f
 ```
 
 - `dev-tpmrm0.device` が無い環境での drop-in の書き方は [02](02_netopeer2_systemd.md) §3 にある。
 - plugin が読み込まれたかは [02](02_netopeer2_systemd.md) §5 の 7、8 で確かめる。
-- ルートの CMake は Verifier（`verifier/`、§5.2）も構成する（`option(BUILD_VERIFIER)`）。expat、tss2-mu の dev パッケージがそろっているときだけ
-  既定で ON になり、guest にそれらが無ければ `rats-verify: not built` と出して attester だけを構成する。`rats-verify` には install の規則が無いので、
-  guest でビルドされても `make install` には影響しない。`-DBUILD_VERIFIER=OFF` で明示的に外せる。
+- ルートの CMake は、既定で Verifier（`verifier/`、§5.2）も構成する（`option(BUILD_VERIFIER)`。既定は ON）。expat と tss2-mu は `REQUIRED` で探すので、
+  dev パッケージが無いと cmake がエラーで止まる。そのときは `-DBUILD_VERIFIER=OFF` を付けて attester だけを構成する。
+  `rats-verify` には install の規則が無いので、guest でビルドされても `make install` には影響しない。
 
 ## 4. メッセージの例
 
@@ -560,8 +564,8 @@ Verifier を構成すると、`cmake ..` の時点で `verifier/CMakeLists.txt` 
 
 ```text
 build/
-├── rats-verify                       # make でできる（§5.2）
 └── verifier/                         # 作業ディレクトリ
+    ├── rats-verify                   # make でできる（§5.2）
     ├── make_challenge.sh             # ソースからコピー（§4.2）
     ├── templates/challenge.xml.tmpl  # ソースからコピー（§4.1）
     ├── enroll/                       # AK の公開情報（§2.3）
@@ -609,21 +613,20 @@ tar xzf ~/verifier-data-<日付>.tgz -C build/verifier
 - 署名の検証の手順は tpm2_checkquote の `verify()` に合わせる（TPMS_ATTEST のダイジェストに `EVP_PKEY_verify`。戻り値が 1 のときだけ成功）。
   ただし tpm2_checkquote のように RSA の padding を順に試すことはせず、TPMT_SIGNATURE の sigAlg に従う。
 
-ビルドはルートの CMake に含まれる（`option(BUILD_VERIFIER)`。3 つのライブラリが見つかったときだけ既定で ON）。
-`verifier/` 単独でも構成できる。どちらでも、実行ファイルは build ディレクトリの直下に、作業ディレクトリ（§5.1）は `<build>/verifier/` にできる。
+ビルドはルートの CMake に含まれる（`option(BUILD_VERIFIER)`。既定は ON で、3 つのライブラリが見つからないと cmake がエラーで止まる）。
+`verifier/CMakeLists.txt` はルートから `add_subdirectory(verifier)` で読まれる前提で、`verifier/` 単独では構成できない。
+実行ファイルは作業ディレクトリ（§5.1）と同じ `<build>/verifier/` にできる。
 
 ```bash
 # host
 cd ~/github/tpm-remote-attestation-netopeer2
 mkdir -p build && cd build
-cmake .. && make           # build/rats-verify と build/verifier/（attester の plugin も一緒にビルドする）
-# または verifier/ 単独で: cd verifier && cmake -S . -B build && cmake --build build
-#                          → verifier/build/rats-verify と verifier/build/verifier/
+cmake .. && make           # build/verifier/rats-verify と作業ディレクトリ（attester の plugin も一緒にビルドする）
 ```
 
 ```bash
 # host（作業ディレクトリ build/verifier/ で）
-../rats-verify --reply out/reply.xml --nonce out/nonce.bin \
+./rats-verify --reply out/reply.xml --nonce out/nonce.bin \
     --ak enroll/ak-cert-0.pem \
     --golden ref-values/golden.xml \
     [--dump out/]        # tpm2_checkquote 用のファイルを書き出す（§5.3）
@@ -643,7 +646,7 @@ cmake .. && make           # build/rats-verify と build/verifier/（attester �
 | 構造体 | `unmarshal_structures()` | quote-data → TPM2B_ATTEST → TPMS_ATTEST、quote-signature → TPMT_SIGNATURE（tss2-mu） |
 | 検査 | `check_signature()`、`check_magic_type()`、`check_nonce()`、`check_pcr_select()`、`check_pcr_digest()`、`check_golden()`、`check_clock()` | 下の検査 1〜7 |
 | 出力 | `print_result()`、`write_dump()` | 結果のテキスト、`--dump`（§5.3） |
-| ビルド | `CMakeLists.txt` | `add_executable(rats-verify)`。作業ディレクトリ（§5.1）を作り、`make_challenge.sh` とテンプレートをコピーする。ルートの CMake から入るほか、`verifier/` 単独でも構成できる |
+| ビルド | `CMakeLists.txt` | `add_executable(rats-verify)`。実行ファイルと作業ディレクトリ（§5.1）を `<build>/verifier/` に作り、`make_challenge.sh` とテンプレートをコピーする。ルートの CMake から入る（単独では構成できない） |
 
 **処理の流れ**（`main()`）:
 

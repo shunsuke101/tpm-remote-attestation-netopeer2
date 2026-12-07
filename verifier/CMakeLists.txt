@@ -2,8 +2,8 @@
 # design: doc/design/05_challenge_response.md §5.2（検査 1〜7）、§5.3（--dump）
 #
 # ルートの CMakeLists.txt から add_subdirectory(verifier) で入る。
-# 実行ファイルは build ディレクトリの直下、作業ディレクトリ（enroll/ など）は <build>/verifier/ に置く。
-# 作業ディレクトリから ../rats-verify で呼べる。install はしない（host で build/ から実行する）。
+# 実行ファイルと作業ディレクトリ（enroll/ など）は、どちらも <build>/verifier/ に置く。
+# 作業ディレクトリで ./rats-verify として呼ぶ。install はしない（host で build/verifier/ から実行する）。
 
 if(NOT PROJECT_DESC)
     message(FATAL_ERROR "Please use the root CMakeLists file instead.")

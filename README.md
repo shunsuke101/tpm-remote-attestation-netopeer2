@@ -13,7 +13,7 @@ NETCONF（netopeer2 + sysrepo）と RFC 9684 の YANG `ietf-tpm-remote-attestati
 | `doc/design/` | 設計書（README、01〜06）。§9 にこのリポジトリのディレクトリ構成 |
 | `doc/notes/` | 研究ノート（日付付き）。`doc/*.pdf` は RFC 6241/6242/7950/8348/9334/9683/9684 と TCG TPM 2.0 Library Part 2/3 |
 | `attester/` | guest 側。plugin のソース（`src/`）、YANG（`yang/`）、初期設定と NACM（`config/`）、`provision_ak.sh`、systemd の drop-in、導入スクリプト |
-| `verifier/` | host 側。C の Verifier `src/rats-verify.c`、`src/make_challenge.sh`、`templates/`。ビルドすると `build/rats-verify` と作業ディレクトリ `build/verifier/`（`enroll/`、`ref-values/`、`out/`）ができる。詳細は [verifier/README.md](verifier/README.md) |
+| `verifier/` | host 側。C の Verifier `src/rats-verify.c`、`src/make_challenge.sh`、`templates/`。ビルドすると作業ディレクトリ `build/verifier/`（`rats-verify`、`make_challenge.sh`、`enroll/`、`ref-values/`、`out/`）ができる。詳細は [verifier/README.md](verifier/README.md) |
 | `tests/` | yanglint による検証と、テスト計画への参照 |
 | `CMakeLists.txt`、`CMakeModules/` | attester（guest 向け plugin）と verifier（host 向け `rats-verify`）のビルド。Find モジュールは Netopeer2 から流用（BSD-3） |
 
@@ -45,7 +45,7 @@ cmake --build build
 cd build
 sudo make install
 cd verifier
-./make_challenge out
+./make_challenge.sh
 netopeer2-cli
 >connect --host localhost --login ubuntu -p 8300
 >status
@@ -62,13 +62,14 @@ cmake --build build
 cd build
 sudo make install                           
 cd attester
-./provision_ak.sh                            # 05 §2.2。sudo なし。AK の公開情報を build/keys/ に書き出す
+./provision_ak.sh                            # 05 §2.2。sudo なし。AK の公開情報を build/attester/keys/ に書き出す
 sudo systemctl daemon-reload 
 sudo systemctl enable --now sysrepo-plugind
 sudo systemctl restart sysrepo-plugind
 ```
 
-## 状態（2026-10-14）
-- 手順 ⑤: attester（`attester/src/`）は guest の sysrepo-plugind で動いており、host の netopeer2-cli から quote が返る（2026-10-14、テスト N-1）。
-  Verifier は C の `rats-verify`（`verifier/src/rats-verify.c`）で、同じ応答の検査 1〜5、7、8 が通った。golden（`build/verifier/ref-values/golden.xml`）は未作成なので
-  結果はまだ INCOMPLETE。設計は [doc/design/05_challenge_response.md](doc/design/05_challenge_response.md)。
+## 状態（2026-12-07）
+- 手順 ⑤: attester（`attester/src/`）は guest の sysrepo-plugind で動いており、host の netopeer2-cli から quote が返る（2026-10-14 から。テスト N-1）。
+  Verifier は C の `rats-verify`（`verifier/src/rats-verify.c`。検査 1〜7）。2026-12-07 に golden（`build/verifier/ref-values/golden.xml`）を作り、
+  7 項目とも ok で PASS になった（golden と同じ応答で検証した結果）。新しい nonce の応答による確認と、テスト計画の残り（N-2〜N-6、異常系）はこれから。
+  設計は [doc/design/05_challenge_response.md](doc/design/05_challenge_response.md)。
