@@ -155,12 +155,15 @@ Reference Value に差し替える。それまでは、新しい形式を作ら�
 | 要素 | 扱い |
 |---|---|
 | `certificate-name` | 必須。応答の `certificate-name` と一致しなければならない |
-| `unsigned-pcr-values` | 必須（PCR 値が 1 つ以上）。bank（`tpm20-hash-algo`）と PCR 番号の組ごとに、応答の値と照合する |
+| `unsigned-pcr-values` | 必須（PCR 0〜9 の値が 1 つ以上）。bank（`tpm20-hash-algo`）と PCR 番号の組ごとに、PCR 0〜9 の値を応答の値と照合する。PCR 10 以上は値を照合しない（下記） |
 | `quote-data`、`quote-signature` など | 読まない（保存する前に検査 1〜5 で確かめてある） |
 
-- golden に入れた PCR は、検査 4 で「quote に含まれていなければならない PCR」になる（Verifier が期待する selection は golden で決まる。§5.2）。
-- golden に入れていない PCR は、quote に含まれていても検査 6 で「未評価」になる。
-  例えば PCR 9 の変化（§6.2 の E-5）を検出するには、PCR 0〜10 を要求した応答から golden を作る。
+- golden に入れた PCR は、検査 4 で「quote に含まれていなければならない PCR」になる（Verifier が期待する selection は golden で決まる。§5.2）。PCR 10 以上もこれに含まれる。
+- golden と値を照合するのは PCR 0〜9 だけ（`rats-verify.c` の `GOLDEN_PCR_MAX`）。PCR 10（IMA）は OS が動いている間に extend されるので、golden とは比べない。
+  quote には含め（AK の署名で守られた値を得るため。検査 4、5）、値が正しいかは `log-retrieval` で取った IMA の log の replay で確かめる（[06](06_future_extensions.md) §1。未実装）。
+  検査 6 の結果の行には `PCR 10+ left to log replay: sha256:10` と出る。結果（PASS / FAIL）には影響しない。
+- golden に入れていない PCR 0〜9 は、quote に含まれていても検査 6 で「未評価」になる。
+  例えば PCR 9 の変化（§6.2 の E-5）を検出するには、PCR 0〜10 を要求した応答から golden を作る（PCR 10 を quote に含めることも要求できる）。
 - golden が `<rpc-error>` だったり、XML や base64 として読めなかったりしたら、入力の誤り（終了コード 2）にする。
 
 作り方（host、作業ディレクトリ `build/verifier/` で）。検査 1〜5 が ok であることを確かめてから保存する
@@ -698,9 +701,9 @@ quote-signature = TPMT_SIGNATURE (ECDSA)
 | 1 | 署名 | TPMS_ATTEST（size の 2 バイトは含めない）を署名のハッシュ（sha256）でダイジェストにし、`EVP_PKEY_verify` で検証する。ECDSA は (r, s) を `i2d_ECDSA_SIG` で DER にする。RSASSA / RSAPSS も受け付けるが、padding は推測せず TPMT_SIGNATURE の sigAlg に従う。鍵の種類が合わなければ失敗 | 改ざん、別の AK |
 | 2 | magic と type | `0xFF544347`、`0x8018` | TPM 以外が作った構造体 |
 | 3 | nonce | `extraData == nonce.bin` | リプレイ（古い応答の使い回し） |
-| 4 | pcrSelect | challenge.xml を使わず、quote の pcrSelect を次と照合する。(a) `unsigned-pcr-values` と一致する（選ばれた PCR の値がすべてあり、余計な PCR や重複が無く、値の長さが bank のダイジェスト長である）。(b) golden があれば、golden の bank と PCR がすべて quote に含まれる（Verifier が期待する selection は golden で決まる） | 要求と異なる PCR の quote、golden が要求する PCR の欠け |
+| 4 | pcrSelect | challenge.xml を使わず、quote の pcrSelect を次と照合する。(a) `unsigned-pcr-values` と一致する（選ばれた PCR の値がすべてあり、余計な PCR や重複が無く、値の長さが bank のダイジェスト長である）。(b) golden があれば、golden の bank と PCR（値を照合しない PCR 10 以上も含む）がすべて quote に含まれる（Verifier が期待する selection は golden で決まる） | 要求と異なる PCR の quote、golden が要求する PCR の欠け |
 | 5 | pcrDigest | `unsigned-pcr-values` を selection の順（bank の順、各 bank の中は PCR 番号の昇順）に連結し、署名のハッシュでダイジェストにして `pcrDigest` と一致する（TPM2_Quote は AK の scheme のハッシュで pcrDigest を作る。tpm2_checkquote も同じ） | unsigned-pcr-values の改ざん |
-| 6 | Reference Value | 5 が通った PCR 値が golden と一致する。golden に無い PCR は「未評価」として報告する。golden の `certificate-name` が応答と違えば失敗。`--golden` が無い、または golden に quote の PCR が 1 つも無ければ「未評価」（結果は INCOMPLETE） | 構成の変化、改ざんされた起動 |
+| 6 | Reference Value | 5 が通った PCR 0〜9 の値が golden と一致する。golden に無い PCR は「未評価」として報告する。PCR 10 以上は golden と比べず、log の replay に回すものとして報告する（§2.5）。golden の `certificate-name` が応答と違えば失敗。`--golden` が無い、または golden に quote の PCR 0〜9 が 1 つも無ければ「未評価」（結果は INCOMPLETE） | 構成の変化、改ざんされた起動 |
 | 7 | clockInfo | `safe == 1`。`clock`、`resetCount`、`restartCount` は結果に記録する（前回の quote との比較はしない。応答の新しさは検査 3 の nonce で確かめる） | TPM の中での clock の巻き戻し |
 `qualifiedSigner` は照合しない。検査 1 で登録した AK の公開鍵で署名を確かめれば、quote がその AK で作られたことは分かる。
 AK は `fixedTPM|fixedParent` なので、別の親の下に複製されて qualified name だけが変わることも無い。

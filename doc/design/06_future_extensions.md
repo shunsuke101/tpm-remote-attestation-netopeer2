@@ -59,6 +59,8 @@ sudo systemctl restart netopeer2-server sysrepo-plugind
   引き継がれていなければ、u-boot から Linux への event log の受け渡しを調べる必要がある。
 - PCR 8〜9 は GRUB によるものとみられる。GRUB の event が event log に含まれるかを確認する。
 - IMA は、`run_qemu_ima.sh`（2026-11-06 に bin リポジトリから削除された。git の履歴にある）と IMA 用のイメージを使う。PCR 10 を `tpm20-pcr-bank` に追加する（2026-10-22 に追加済み。challenge の例も PCR 0〜10 を要求する）。
+  `rats-verify` は PCR 10 の値を golden と比べない（golden で照合するのは PCR 0〜9。[05](05_challenge_response.md) §2.5）。PCR 10 は quote に含まれることだけを検査 4 で確かめているので、
+  IMA の log の replay で、quote の PCR 10（検査 5 を通ったもの）と一致することを確かめる。
 - event log は大きくなる。`log-selector` の `last-index-number` と `log-entry-quantity` で分割して取得する。
   Verifier は前回の位置を覚えておき、差分だけを取る。
 - Verifier に replay を実装する。bank ごとに初期値（通常は 0。PCR 0 は locality の影響を受ける場合がある）から extend を順にやり直し、

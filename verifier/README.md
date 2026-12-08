@@ -61,6 +61,7 @@ netopeer2-cli                              # このディレクトリで起動�
   NETCONF の応答から AK を取り込むこと（TOFU）はしない。
 - **Reference Value（§2.5）**: `ref-values/golden.xml` は、既知の正常状態で 1 回 attestation を行い、検査 1〜5 が通った応答（`reply.xml`）を
   そのまま保存したもの。`rats-verify` はその `certificate-name` と `unsigned-pcr-values` だけを読む。
+  golden と値を照合するのは PCR 0〜9 だけ。PCR 10（IMA）以上は quote に含まれることだけを要求し（検査 4）、値は IMA の log の replay で確かめる（06 §1。未実装）。
   **「保存した時点の状態を信頼する」という前提**に立っている。event log の replay による期待値の算出は
   [06](../doc/design/06_future_extensions.md) §1 で扱う（golden の形式も、そのとき XML / SWID / CoSWID の Reference Value に差し替える）。golden が無いときは検査 6 を「未評価」とし、PASS にはしない。
 - swtpm の状態（2026-11-09 からは host の `~/mytpm/state`。それまでは `/tmp/emulated_tpm`）が消えると AK が変わり、署名検証が失敗する（§2.4）。`provision_ak.sh` を実行し直して再登録する。

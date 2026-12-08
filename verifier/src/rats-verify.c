@@ -9,6 +9,8 @@
  *   ref-valuesにmanifestが必要な時に必要になる
  * 送った challenge.xml は入力にしない。nonce は --nonce で渡し、PCR selection の期待値は golden（ref-values）から取る。
  * golden は既知の正常状態で取った reply.xml（certificate-name と unsigned-pcr-values だけを読む。05 §2.5）。
+ * golden と値を照合するのは PCR 0〜GOLDEN_PCR_MAX（9）だけ。PCR 10（IMA）以上は、golden にあれば quote に含まれることを
+ * 要求する（検査 4）が、値は golden と比べない。その値は log-retrieval で取った log の replay で確かめる（06 §1。未実装）。
  * 結果は検査ごとに 1 行のテキストで標準出力に出す（最後の行が "result PASS|FAIL|INCOMPLETE"）。
  *
  * 依存: expat（XML）、tss2-mu（TPM2B_ATTEST / TPMS_ATTEST / TPMT_SIGNATURE の unmarshal）、
@@ -19,9 +21,10 @@
  *   1 signature        TPMS_ATTEST（TPM2B_ATTEST の size を除いた部分）のハッシュを AK の公開鍵で検証する
  *   2 magic_type       magic == TPM2_GENERATED_VALUE、type == TPM2_ST_ATTEST_QUOTE
  *   3 nonce            extraData == nonce.bin
- *   4 pcr_select       pcrSelect が unsigned-pcr-values と一致し、golden が要求する PCR をすべて含む
+ *   4 pcr_select       pcrSelect が unsigned-pcr-values と一致し、golden が要求する PCR（PCR 10 以上も含む）をすべて含む
  *   5 pcr_digest       unsigned-pcr-values を selection の順に連結したハッシュ == pcrDigest
- *   6 golden           5 が通った PCR 値 == golden（golden に無い PCR は「未評価」。golden が無ければ PASS にしない）
+ *   6 golden           5 が通った PCR 0〜9 の値 == golden（golden に無い PCR は「未評価」。PCR 10 以上は比べず、
+ *                      log の replay に回す。golden が無ければ PASS にしない）
  *   7 clock            safe == 1（clock、resetCount、restartCount は結果に記録するだけ）
  *
  */
@@ -56,6 +59,7 @@
 
 #define MAX_FILE    (16u * 1024 * 1024)     /* 読み込むファイルの上限 */
 #define MAX_PCR_VALUES (TPM2_NUM_PCR_BANKS * TPM2_MAX_PCRS)
+#define GOLDEN_PCR_MAX 9    /* golden と値を照合する PCR の上限。PCR 10（IMA）以上は log の replay で確かめる（06 §1） */
 
 /* ハッシュアルゴリズム（TPM2_ALG_ID ↔ 名前、digest の長さ、OpenSSL の EVP_MD） */
 static const struct alg {
@@ -1214,13 +1218,15 @@ check_pcr_digest(rats_verify_ctx *ctx)
     }
 }
 
-/* 6 Reference Value（golden）。検査 5 が通った値だけを比べる。golden に無い PCR は「未評価」として報告する */
+/* 6 Reference Value（golden）。検査 5 が通った値だけを比べる。golden に無い PCR は「未評価」として報告する。
+ * 比べるのは PCR 0〜GOLDEN_PCR_MAX だけ。それより上（PCR 10 の IMA など）は golden と比べず、log の replay に回すものとして報告する
+ * （quote に含まれることは検査 4 で、値が改ざんされていないことは検査 5 で確かめてある） */
 static void
 check_golden(rats_verify_ctx *ctx)
 {
     const TPML_PCR_SELECTION *sel = &ctx->attest.attested.quote.pcrSelect;
-    char mism[256] = "", uneval[256] = "", namebuf[16];
-    size_t ml = 0, ul = 0;
+    char mism[256] = "", uneval[256] = "", bylog[256] = "", tail[600] = "", namebuf[16];
+    size_t ml = 0, ul = 0, bl = 0, tl = 0;
     unsigned compared = 0, i;
     uint32_t b;
 
@@ -1247,6 +1253,10 @@ check_golden(rats_verify_ctx *ctx)
             if (!pcr_selected(s, i)) {
                 continue;
             }
+            if (i > GOLDEN_PCR_MAX) {
+                sappend(bylog, sizeof bylog, &bl, "%s%s:%u", bl ? "," : "", bank, i);
+                continue;
+            }
             g = find_value(ctx->golden, ctx->ngolden, s->hash, i);
             if (!g) {
                 sappend(uneval, sizeof uneval, &ul, "%s%s:%u", ul ? "," : "", bank, i);
@@ -1259,12 +1269,18 @@ check_golden(rats_verify_ctx *ctx)
             }
         }
     }
+    if (ul) {
+        sappend(tail, sizeof tail, &tl, "; not evaluated: %s", uneval);
+    }
+    if (bl) {
+        sappend(tail, sizeof tail, &tl, "; PCR %d+ left to log replay: %s", GOLDEN_PCR_MAX + 1, bylog);
+    }
     if (ml) {
-        ck_fail(ctx, CK_GOLDEN, "(mismatch with %s: %s%s%s)", ctx->opt.golden, mism, ul ? "; not evaluated: " : "", uneval);
+        ck_fail(ctx, CK_GOLDEN, "(mismatch with %s: %s%s)", ctx->opt.golden, mism, tail);
     } else if (!compared) {
-        ck_skip(ctx, CK_GOLDEN, "(%s has none of the quoted PCRs; not evaluated: %s)", ctx->opt.golden, uneval);
+        ck_skip(ctx, CK_GOLDEN, "(%s has none of the quoted PCRs 0..%d%s)", ctx->opt.golden, GOLDEN_PCR_MAX, tail);
     } else {
-        ck_ok(ctx, CK_GOLDEN, "(%u PCRs match %s%s%s)", compared, ctx->opt.golden, ul ? "; not evaluated: " : "", uneval);
+        ck_ok(ctx, CK_GOLDEN, "(%u of PCR 0..%d match %s%s)", compared, GOLDEN_PCR_MAX, ctx->opt.golden, tail);
     }
 }
 
@@ -1314,9 +1330,11 @@ load_inputs(rats_verify_ctx *ctx)
             ERR_error_string(ERR_get_error(), NULL));
     }
 
-    /* golden（05 §2.5）: 既知の正常状態で取った reply.xml。certificate-name と unsigned-pcr-values だけを読む */
+    /* golden（05 §2.5）: 既知の正常状態で取った reply.xml。certificate-name と unsigned-pcr-values だけを読む。
+     * PCR 10 以上も読んでおく（値は比べないが、検査 4 で quote に含まれることを要求する） */
     if (ctx->opt.golden) {
         struct xnode *groot = NULL, *gresp = load_response(ctx->opt.golden, &groot, err, sizeof err);
+        size_t k, ncomparable = 0;
 
         if (!gresp) {
             die(EXIT_USAGE, "%s: %s", ctx->opt.golden, err);
@@ -1328,8 +1346,11 @@ load_inputs(rats_verify_ctx *ctx)
         if (read_pcr_values(gresp, ctx->golden, &ctx->ngolden, err, sizeof err)) {
             die(EXIT_USAGE, "%s: %s", ctx->opt.golden, err);
         }
-        if (!ctx->ngolden) {
-            die(EXIT_USAGE, "%s: no unsigned-pcr-values", ctx->opt.golden);
+        for (k = 0; k < ctx->ngolden; k++) {
+            ncomparable += ctx->golden[k].index <= GOLDEN_PCR_MAX;
+        }
+        if (!ncomparable) {
+            die(EXIT_USAGE, "%s: no PCR 0..%d in unsigned-pcr-values", ctx->opt.golden, GOLDEN_PCR_MAX);
         }
         xnode_free(groot);
     }
@@ -1451,11 +1472,12 @@ usage(FILE *out)
         "  --nonce     nonce.bin written by make_challenge.sh (1..64 bytes)\n"
         "  --ak        AK public key, PEM SubjectPublicKeyInfo (enroll/ak-cert-0.pem)\n"
         "  --golden    reference values: a reply.xml captured in a known-good state (ref-values/golden.xml);\n"
-        "              check 6 is skipped without it (no PASS)\n"
+        "              check 6 is skipped without it (no PASS). Values are compared for PCR 0..%d only;\n"
+        "              higher PCRs in it (PCR 10, IMA) must be quoted (check 4) but are left to log replay\n"
         "  --dump DIR  write quote.msg, quote.sig and pcrs.bin for tpm2_checkquote (§5.3)\n"
         "\n"
         "output: one line per check, \"pcr <bank> <index> <hex>\" lines, then \"result PASS|FAIL|INCOMPLETE\"\n"
-        "exit status: 0 = PASS, 1 = FAIL or INCOMPLETE (a check was skipped), 2 = bad input\n", progname);
+        "exit status: 0 = PASS, 1 = FAIL or INCOMPLETE (a check was skipped), 2 = bad input\n", progname, GOLDEN_PCR_MAX);
 }
 
 int
