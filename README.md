@@ -5,13 +5,9 @@ NETCONF（netopeer2 + sysrepo）と RFC 9684 の YANG `ietf-tpm-remote-attestati
 - Attester（guest）は sysrepo-plugind の plugin `rats-attester.so` で RPC を受け、TPM2_Quote の結果（`quote-data`、`quote-signature`、`unsigned-pcr-values`）を返す。
 - Verifier は署名、nonce、PCR digest、Reference Value を照合して合否を判定する。
 
-全体の構成、確定パラメータ、手順 ①〜⑤ の対応は [doc/design/README.md](doc/design/README.md)。
-
 ## 構成
 | パス | 内容 |
 |---|---|
-| `doc/design/` | 設計書（README、01〜06）。§9 にこのリポジトリのディレクトリ構成 |
-| `doc/notes/` | 研究ノート（日付付き）。`doc/*.pdf` は RFC 6241/6242/7950/8348/9334/9683/9684 と TCG TPM 2.0 Library Part 2/3 |
 | `attester/` | guest 側。plugin のソース（`src/`）、YANG（`yang/`）、初期設定と NACM（`config/`）、`provision_ak.sh`、systemd の drop-in、導入スクリプト |
 | `verifier/` | host 側。C の Verifier `src/rats-verify.c`、`src/make_challenge.sh`、`templates/`。ビルドすると作業ディレクトリ `build/verifier/`（`rats-verify`、`make_challenge.sh`、`enroll/`、`ref-values/`、`out/`）ができる。詳細は [verifier/README.md](verifier/README.md) |
 | `tests/` | yanglint による検証と、テスト計画への参照 |
@@ -68,8 +64,3 @@ sudo systemctl enable --now sysrepo-plugind
 sudo systemctl restart sysrepo-plugind
 ```
 
-## 状態（2026-12-07）
-- 手順 ⑤: attester（`attester/src/`）は guest の sysrepo-plugind で動いており、host の netopeer2-cli から quote が返る（2026-10-14 から。テスト N-1）。
-  Verifier は C の `rats-verify`（`verifier/src/rats-verify.c`。検査 1〜7）。2026-12-07 に golden（`build/verifier/ref-values/golden.xml`）を作り、
-  7 項目とも ok で PASS になった（golden と同じ応答で検証した結果）。新しい nonce の応答による確認と、テスト計画の残り（N-2〜N-6、異常系）はこれから。
-  設計は [doc/design/05_challenge_response.md](doc/design/05_challenge_response.md)。
