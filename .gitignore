@@ -1,5 +1,7 @@
 # build（provision_ak.sh の出力 build/keys/ も含む）
 build/
+#doc
+doc
 # provision_ak.sh をソースのまま実行したときの出力
 /attester/keys/
 *.so
