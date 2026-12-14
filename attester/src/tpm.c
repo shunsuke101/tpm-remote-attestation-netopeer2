@@ -11,8 +11,10 @@
 #include <tss2/tss2_rc.h>
 #include <tss2/tss2_tctildr.h>
 
+#include "err.h"
 #include "tpm.h"
 
+/* TSS2 の関数が失敗したとき: 「what: Tss2_RC_Decode(rc)」を書いて -1 を返す */
 static int
 fail_rc(char *errmsg, size_t errlen, const char *what, TSS2_RC rc)
 {
@@ -135,16 +137,14 @@ read_properties(rats_tpm_ctx *ctx, char *errmsg, size_t errlen)
     }
 
     if (strcmp(family, "2.0")) {
-        snprintf(errmsg, errlen, "TPM2_PT_FAMILY_INDICATOR is \"%s\", expected \"2.0\"", family);
-        return -1;
+        return rats_fail(errmsg, errlen, -1, "TPM2_PT_FAMILY_INDICATOR is \"%s\", expected \"2.0\"", family);
     }
     if (!have_manufacturer || !have_pcr_count) {
-        snprintf(errmsg, errlen, "TPM did not report TPM2_PT_MANUFACTURER or TPM2_PT_PCR_COUNT");
-        return -1;
+        return rats_fail(errmsg, errlen, -1, "TPM did not report TPM2_PT_MANUFACTURER or TPM2_PT_PCR_COUNT");
     }
     if ((ctx->pcr_count == 0) || (ctx->pcr_count > TPM2_MAX_PCRS)) {
-        snprintf(errmsg, errlen, "TPM2_PT_PCR_COUNT = %" PRIu32 " is out of range (1..%d)", ctx->pcr_count, TPM2_MAX_PCRS);
-        return -1;
+        return rats_fail(errmsg, errlen, -1, "TPM2_PT_PCR_COUNT = %" PRIu32 " is out of range (1..%d)", ctx->pcr_count,
+                TPM2_MAX_PCRS);
     }
     return 0;
 }
@@ -216,8 +216,8 @@ rats_tpm_finalize(rats_tpm_ctx *ctx)
     memset(ctx, 0, sizeof *ctx);
 }
 
-static int
-selection_has_bits(const TPMS_PCR_SELECTION *s)
+int
+rats_sel_has_bits(const TPMS_PCR_SELECTION *s)
 {
     uint8_t i;
 
@@ -229,36 +229,37 @@ selection_has_bits(const TPMS_PCR_SELECTION *s)
     return 0;
 }
 
-int
-rats_tpm_has_bank(const rats_tpm_ctx *ctx, TPM2_ALG_ID hash)
+const TPMS_PCR_SELECTION *
+rats_sel_find(const TPML_PCR_SELECTION *list, TPM2_ALG_ID hash)
 {
     uint32_t i;
 
-    for (i = 0; i < ctx->banks.count && i < TPM2_NUM_PCR_BANKS; i++) {
-        if ((ctx->banks.pcrSelections[i].hash == hash) && selection_has_bits(&ctx->banks.pcrSelections[i])) {
-            return 1;
+    for (i = 0; i < list->count && i < TPM2_NUM_PCR_BANKS; i++) {
+        if (list->pcrSelections[i].hash == hash) {
+            return &list->pcrSelections[i];
         }
     }
-    return 0;
+    return NULL;
 }
 
 int
-rats_tpm_quote(rats_tpm_ctx *ctx, const uint8_t *nonce, size_t nonce_len, const TPML_PCR_SELECTION *sel,
+rats_tpm_has_bank(const rats_tpm_ctx *ctx, TPM2_ALG_ID hash)
+{
+    /* TPM2_CAP_PCRS は hash ごとに 1 つの項目を返すので、最初に見つかったものだけを見ればよい */
+    const TPMS_PCR_SELECTION *s = rats_sel_find(&ctx->banks, hash);
+
+    return s && rats_sel_has_bits(s);
+}
+
+int
+rats_tpm_quote(rats_tpm_ctx *ctx, const TPM2B_DATA *nonce, const TPML_PCR_SELECTION *sel,
         TPM2B_ATTEST **quoted, TPMT_SIGNATURE **sig, char *errmsg, size_t errlen)
 {
-    TPM2B_DATA qd = { .size = 0 };
     TPMT_SIG_SCHEME scheme = { .scheme = TPM2_ALG_NULL };   /* AK に設定された方式（ECDSA/SHA-256）を使う */
     TSS2_RC rc;
 
-    if (nonce_len > sizeof qd.buffer) {
-        snprintf(errmsg, errlen, "nonce of %zu bytes does not fit in TPM2B_DATA (%zu)", nonce_len, sizeof qd.buffer);
-        return -1;
-    }
-    qd.size = (UINT16)nonce_len;
-    memcpy(qd.buffer, nonce, nonce_len);
-
     /* AK の認可値は空なので、Esys_TR_SetAuth は不要。パスワードセッションで空の認可を送る */
-    rc = Esys_Quote(ctx->esys_ctx, ctx->ak, ESYS_TR_PASSWORD, ESYS_TR_NONE, ESYS_TR_NONE, &qd, &scheme, sel, quoted, sig);
+    rc = Esys_Quote(ctx->esys_ctx, ctx->ak, ESYS_TR_PASSWORD, ESYS_TR_NONE, ESYS_TR_NONE, nonce, &scheme, sel, quoted, sig);
     if (rc) {
         return fail_rc(errmsg, errlen, "Esys_Quote", rc);
     }
@@ -290,11 +291,30 @@ selection_is_empty(const TPML_PCR_SELECTION *sel)
     uint32_t i;
 
     for (i = 0; i < sel->count && i < TPM2_NUM_PCR_BANKS; i++) {
-        if (selection_has_bits(&sel->pcrSelections[i])) {
+        if (rats_sel_has_bits(&sel->pcrSelections[i])) {
             return 0;
         }
     }
     return 1;
+}
+
+/* 1 回の TPM2_PCR_Read の結果（vals）を、values の後ろに積む。out は、そのとき TPM が実際に返した PCR の selection */
+static int
+append_pcr_values(struct rats_pcr_values *values, const TPML_PCR_SELECTION *out, const TPML_DIGEST *vals,
+        char *errmsg, size_t errlen)
+{
+    uint32_t i;
+
+    if ((vals->count == 0) || selection_is_empty(out)) {
+        return rats_fail(errmsg, errlen, -1, "Esys_PCR_Read returned no values for the remaining selection");
+    }
+    for (i = 0; i < vals->count && i < 8; i++) {
+        if (values->count >= RATS_MAX_PCR_VALUES) {
+            return rats_fail(errmsg, errlen, -1, "too many PCR values (more than %d)", RATS_MAX_PCR_VALUES);
+        }
+        values->digest[values->count++] = vals->digests[i];
+    }
+    return 0;
 }
 
 int
@@ -303,39 +323,25 @@ rats_tpm_pcr_read(rats_tpm_ctx *ctx, const TPML_PCR_SELECTION *sel, struct rats_
 {
     TPML_PCR_SELECTION remaining = *sel;
     TSS2_RC rc;
+    int ret = 0;
 
     values->count = 0;
-    while (!selection_is_empty(&remaining)) {
+    while (!ret && !selection_is_empty(&remaining)) {
         UINT32 update_counter = 0;
         TPML_PCR_SELECTION *out = NULL;
         TPML_DIGEST *vals = NULL;
-        uint32_t i;
 
         rc = Esys_PCR_Read(ctx->esys_ctx, ESYS_TR_NONE, ESYS_TR_NONE, ESYS_TR_NONE, &remaining, &update_counter, &out, &vals);
         if (rc) {
             return fail_rc(errmsg, errlen, "Esys_PCR_Read", rc);
         }
-        /* 1 回で返るのは最大 8 個。返ってきた順に積む（selection の順 = bank の順、PCR 番号の昇順） */
-        if ((vals->count == 0) || selection_is_empty(out)) {
-            Esys_Free(out);
-            Esys_Free(vals);
-            snprintf(errmsg, errlen, "Esys_PCR_Read returned no values for the remaining selection");
-            return -1;
-        }
-        for (i = 0; i < vals->count && i < 8; i++) {
-            if (values->count >= RATS_MAX_PCR_VALUES) {
-                Esys_Free(out);
-                Esys_Free(vals);
-                snprintf(errmsg, errlen, "too many PCR values (more than %d)", RATS_MAX_PCR_VALUES);
-                return -1;
-            }
-            values->digest[values->count++] = vals->digests[i];
-        }
+        /* 1 回で返るのは最大 8 個。返ってきた順に積み（selection の順 = bank の順、PCR 番号の昇順）、残りから消す */
+        ret = append_pcr_values(values, out, vals, errmsg, errlen);
         selection_clear(&remaining, out);
         Esys_Free(out);
         Esys_Free(vals);
     }
-    return 0;
+    return ret;
 }
 
 int

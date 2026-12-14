@@ -47,7 +47,7 @@ int rats_tpm_has_bank(const rats_tpm_ctx *ctx, TPM2_ALG_ID hash);
 
 /* TPM2_Quote（§3.5 の 5）。qualifyingData = nonce、scheme = TPM2_ALG_NULL（AK に設定された ECDSA/SHA-256 を使う）。
  * *quoted と *sig は Esys_Free で解放する */
-int rats_tpm_quote(rats_tpm_ctx *ctx, const uint8_t *nonce, size_t nonce_len, const TPML_PCR_SELECTION *sel,
+int rats_tpm_quote(rats_tpm_ctx *ctx, const TPM2B_DATA *nonce, const TPML_PCR_SELECTION *sel,
         TPM2B_ATTEST **quoted, TPMT_SIGNATURE **sig, char *errmsg, size_t errlen);
 
 /* TPM2_PCR_Read を、残りが無くなるまで繰り返す（§3.5 の 7）。values は sel の順（bank の順、PCR 番号の昇順） */
@@ -56,5 +56,32 @@ int rats_tpm_pcr_read(rats_tpm_ctx *ctx, const TPML_PCR_SELECTION *sel, struct r
 
 /* Esys_GetTestResult が TPM2_RC_SUCCESS なら 1（status = operational）、それ以外は 0 */
 int rats_tpm_is_operational(rats_tpm_ctx *ctx);
+
+/*
+ * --- PCR selection の補助関数 ---
+ * PCR の集まりは、TPM の構造体のまま持つ: TPMS_PCR_SELECTION は 1 つの bank（hash と、PCR 番号をビットにした pcrSelect）、
+ * TPML_PCR_SELECTION はその並び。TPM が持つ bank（ctx->banks）、running の tpm20-pcr-bank、RPC で要求された selection の
+ * どれにも使う。
+ */
+
+/* ビットマップ select（pcrSelect）で、PCR idx が選ばれていれば 0 以外 */
+static inline int
+rats_pcr_isset(const uint8_t *select, unsigned idx)
+{
+    return select[idx / 8] & (1u << (idx % 8));
+}
+
+/* ビットマップ select（pcrSelect）で、PCR idx を選ぶ */
+static inline void
+rats_pcr_set(uint8_t *select, unsigned idx)
+{
+    select[idx / 8] |= (uint8_t)(1u << (idx % 8));
+}
+
+/* s の pcrSelect（sizeofSelect バイト）で、PCR が 1 つでも選ばれていれば 1 */
+int rats_sel_has_bits(const TPMS_PCR_SELECTION *s);
+
+/* list の中から hash の bank を探す。無ければ NULL */
+const TPMS_PCR_SELECTION *rats_sel_find(const TPML_PCR_SELECTION *list, TPM2_ALG_ID hash);
 
 #endif /* RATS_TPM_H */

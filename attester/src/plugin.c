@@ -20,15 +20,21 @@
 #define RATS_ATTESTER_CONF "/etc/rats-attester.conf"
 #endif
 
+/* identityref の値と TPM2_ALG_ID の対応。identity は "module:identity" の形（libyang の lyd_get_value() が返す形で、
+ * lyd_new_term() に渡す JSON 形式でもある） */
+#define ALG_MODULE "ietf-tcg-algs:"
+
 static const struct {
-    const char *name;
+    const char *identity;
     TPM2_ALG_ID alg;
 } hash_algs[] = {
-    { "TPM_ALG_SHA1",   TPM2_ALG_SHA1 },
-    { "TPM_ALG_SHA256", TPM2_ALG_SHA256 },
-    { "TPM_ALG_SHA384", TPM2_ALG_SHA384 },
-    { "TPM_ALG_SHA512", TPM2_ALG_SHA512 },
+    { ALG_MODULE "TPM_ALG_SHA1",   TPM2_ALG_SHA1 },
+    { ALG_MODULE "TPM_ALG_SHA256", TPM2_ALG_SHA256 },
+    { ALG_MODULE "TPM_ALG_SHA384", TPM2_ALG_SHA384 },
+    { ALG_MODULE "TPM_ALG_SHA512", TPM2_ALG_SHA512 },
 };
+
+#define HASH_ALG_COUNT (sizeof hash_algs / sizeof hash_algs[0])
 
 TPM2_ALG_ID
 rats_alg_from_identity(const char *identity)
@@ -39,13 +45,13 @@ rats_alg_from_identity(const char *identity)
     if (!identity) {
         return TPM2_ALG_NULL;
     }
-    /* libyang の lyd_get_value() は identityref を "module:identity" の形で返す */
+    /* モジュール名（':' まで）は見ずに、identity の名前だけを比べる */
     colon = strchr(identity, ':');
     if (colon) {
         identity = colon + 1;
     }
-    for (i = 0; i < sizeof hash_algs / sizeof hash_algs[0]; i++) {
-        if (!strcmp(identity, hash_algs[i].name)) {
+    for (i = 0; i < HASH_ALG_COUNT; i++) {
+        if (!strcmp(identity, hash_algs[i].identity + strlen(ALG_MODULE))) {
             return hash_algs[i].alg;
         }
     }
@@ -55,25 +61,21 @@ rats_alg_from_identity(const char *identity)
 const char *
 rats_identity_from_alg(TPM2_ALG_ID alg)
 {
-    /* lyd_new_term() に渡す JSON 形式（module:identity）の文字列 */
-    static const char *const identities[] = {
-        "ietf-tcg-algs:TPM_ALG_SHA1", "ietf-tcg-algs:TPM_ALG_SHA256", "ietf-tcg-algs:TPM_ALG_SHA384", "ietf-tcg-algs:TPM_ALG_SHA512",
-    };
     size_t i;
 
-    for (i = 0; i < sizeof hash_algs / sizeof hash_algs[0]; i++) {
+    for (i = 0; i < HASH_ALG_COUNT; i++) {
         if (hash_algs[i].alg == alg) {
-            return identities[i];
+            return hash_algs[i].identity;
         }
     }
     return NULL;
 }
 
 void
-rats_nc_error(sr_session_ctx_t *sess, const char *error_tag, const char *error_path, const char *msg)
+rats_nc_error(sr_session_ctx_t *sess, const char *error_tag, const char *msg)
 {
-    /* §3.6: error-type は常に application。error-info は付けない */
-    sr_session_set_netconf_error(sess, "application", error_tag, NULL, error_path, msg, 0);
+    /* §3.6: error-type は常に application。error-path と error-info は付けない */
+    sr_session_set_netconf_error(sess, "application", error_tag, NULL, NULL, msg, 0);
 }
 
 int
@@ -88,8 +90,40 @@ rats_schema_has_node(sr_session_ctx_t *sess, const char *xpath)
     return node != NULL;
 }
 
+/* running の tpm20-pcr-bank の 1 エントリ → *b（hash と PCR のビットマップ） */
+static int
+bank_from_entry(const struct lyd_node *entry, TPMS_PCR_SELECTION *b, char *errmsg, size_t errlen)
+{
+    const struct lyd_node *child;
+    struct lyd_node *node;
+    const char *id;
+    unsigned long idx;
+
+    /* tpm20-hash-algo は list のキーなので必ずある */
+    if (lyd_find_path(entry, "tpm20-hash-algo", 0, &node)) {
+        return rats_fail(errmsg, errlen, SR_ERR_LY, "tpm20-pcr-bank without tpm20-hash-algo");
+    }
+    id = lyd_get_value(node);
+    b->hash = rats_alg_from_identity(id);
+    if (b->hash == TPM2_ALG_NULL) {
+        return rats_fail(errmsg, errlen, SR_ERR_UNSUPPORTED, "tpm20-pcr-bank %s: hash algorithm not supported by this attester", id);
+    }
+    b->sizeofSelect = TPM2_PCR_SELECT_MAX;
+    for (child = lyd_child(entry); child; child = child->next) {
+        if (strcmp(LYD_NAME(child), "pcr-index")) {
+            continue;
+        }
+        idx = strtoul(lyd_get_value(child), NULL, 10);   /* 型 pcr は 0..31 を YANG が保証している */
+        if (idx >= TPM2_MAX_PCRS) {
+            return rats_fail(errmsg, errlen, SR_ERR_INVAL_ARG, "tpm20-pcr-bank %s: pcr-index %lu out of range", id, idx);
+        }
+        rats_pcr_set(b->pcrSelect, idx);
+    }
+    return SR_ERR_OK;
+}
+
 int
-rats_load_pcr_banks(sr_session_ctx_t *sess, const struct rats_conf *conf, struct rats_banks *banks,
+rats_load_pcr_banks(sr_session_ctx_t *sess, const struct rats_conf *conf, TPML_PCR_SELECTION *banks,
         char *errmsg, size_t errlen)
 {
     sr_data_t *data = NULL;
@@ -97,7 +131,6 @@ rats_load_pcr_banks(sr_session_ctx_t *sess, const struct rats_conf *conf, struct
     struct lyd_node *node;
     char xpath[RATS_ERRLEN];
     uint32_t i;
-    LY_ERR lrc;
     int rc;
 
     memset(banks, 0, sizeof *banks);
@@ -105,12 +138,10 @@ rats_load_pcr_banks(sr_session_ctx_t *sess, const struct rats_conf *conf, struct
     snprintf(xpath, sizeof xpath, RATS_XPATH_SUPPORT "/tpms/tpm[name='%s']", conf->tpm_name);
     rc = sr_get_data(sess, xpath, 0, 0, 0, &data);
     if (rc) {
-        snprintf(errmsg, errlen, "sr_get_data(%s): %s", xpath, sr_strerror(rc));
-        return rc;
+        return rats_fail(errmsg, errlen, rc, "sr_get_data(%s): %s", xpath, sr_strerror(rc));
     }
     if (!data || !data->tree) {
-        snprintf(errmsg, errlen, "tpm[name='%s'] is not configured in running ", conf->tpm_name);
-        rc = SR_ERR_NOT_FOUND;
+        rc = rats_fail(errmsg, errlen, SR_ERR_NOT_FOUND, "tpm[name='%s'] is not configured in running ", conf->tpm_name);
         goto cleanup;
     }
 
@@ -118,66 +149,30 @@ rats_load_pcr_banks(sr_session_ctx_t *sess, const struct rats_conf *conf, struct
     snprintf(xpath, sizeof xpath, RATS_XPATH_SUPPORT "/tpms/tpm[name='%s']/certificates/certificate[name='%s']",
             conf->tpm_name, conf->certificate_name);
     if (lyd_find_path(data->tree, xpath, 0, &node)) {
-        snprintf(errmsg, errlen, "certificate[name='%s'] is not configured under tpm[name='%s'] ",
+        rc = rats_fail(errmsg, errlen, SR_ERR_NOT_FOUND, "certificate[name='%s'] is not configured under tpm[name='%s'] ",
                 conf->certificate_name, conf->tpm_name);
-        rc = SR_ERR_NOT_FOUND;
         goto cleanup;
     }
 
     snprintf(xpath, sizeof xpath, RATS_XPATH_SUPPORT "/tpms/tpm[name='%s']/tpm20-pcr-bank", conf->tpm_name);
-    lrc = lyd_find_xpath(data->tree, xpath, &set);
-    if (lrc) {
-        snprintf(errmsg, errlen, "lyd_find_xpath(%s): %s", xpath, ly_last_logmsg());
-        rc = SR_ERR_LY;
+    if (lyd_find_xpath(data->tree, xpath, &set)) {
+        rc = rats_fail(errmsg, errlen, SR_ERR_LY, "lyd_find_xpath(%s): %s", xpath, ly_last_logmsg());
         goto cleanup;
     }
     for (i = 0; i < set->count; i++) {
-        const struct lyd_node *entry = set->dnodes[i], *child;
-        struct rats_bank *b;
-        const char *id;
-
         if (banks->count >= TPM2_NUM_PCR_BANKS) {
-            snprintf(errmsg, errlen, "more than %d tpm20-pcr-bank entries", TPM2_NUM_PCR_BANKS);
-            rc = SR_ERR_INVAL_ARG;
+            rc = rats_fail(errmsg, errlen, SR_ERR_INVAL_ARG, "more than %d tpm20-pcr-bank entries", TPM2_NUM_PCR_BANKS);
             goto cleanup;
         }
-        b = &banks->bank[banks->count];
-
-        /* tpm20-hash-algo は list のキーなので必ずある */
-        if (lyd_find_path(entry, "tpm20-hash-algo", 0, &node)) {
-            snprintf(errmsg, errlen, "tpm20-pcr-bank without tpm20-hash-algo");
-            rc = SR_ERR_LY;
+        rc = bank_from_entry(set->dnodes[i], &banks->pcrSelections[banks->count], errmsg, errlen);
+        if (rc) {
             goto cleanup;
-        }
-        id = lyd_get_value(node);
-        b->hash = rats_alg_from_identity(id);
-        if (b->hash == TPM2_ALG_NULL) {
-            snprintf(errmsg, errlen, "tpm20-pcr-bank %s: hash algorithm not supported by this attester", id);
-            rc = SR_ERR_UNSUPPORTED;
-            goto cleanup;
-        }
-        for (child = lyd_child(entry); child; child = child->next) {
-            unsigned long idx;
-
-            if (strcmp(LYD_NAME(child), "pcr-index")) {
-                continue;
-            }
-            idx = strtoul(lyd_get_value(child), NULL, 10);   /* 型 pcr は 0..31 を YANG が保証している */
-            if (idx >= TPM2_MAX_PCRS) {
-                snprintf(errmsg, errlen, "tpm20-pcr-bank %s: pcr-index %lu out of range", id, idx);
-                rc = SR_ERR_INVAL_ARG;
-                goto cleanup;
-            }
-            b->select[idx / 8] |= (uint8_t)(1u << (idx % 8));
         }
         banks->count++;
     }
     if (banks->count == 0) {
-        snprintf(errmsg, errlen, "tpm[name='%s'] has no tpm20-pcr-bank (doc/design/04 §5)", conf->tpm_name);
-        rc = SR_ERR_NOT_FOUND;
-        goto cleanup;
+        rc = rats_fail(errmsg, errlen, SR_ERR_NOT_FOUND, "tpm[name='%s'] has no tpm20-pcr-bank (doc/design/04 §5)", conf->tpm_name);
     }
-    rc = SR_ERR_OK;
 
 cleanup:
     ly_set_free(set, NULL);
@@ -187,21 +182,20 @@ cleanup:
 
 /* §3.4 の 7: 設定が TPM と矛盾していないか */
 static int
-check_config_against_tpm(const struct rats_attester *app, const struct rats_banks *banks, char *errmsg, size_t errlen)
+check_config_against_tpm(const struct rats_attester *app, const TPML_PCR_SELECTION *banks, char *errmsg, size_t errlen)
 {
     uint32_t i;
     unsigned idx;
 
     for (i = 0; i < banks->count; i++) {
-        const struct rats_bank *b = &banks->bank[i];
+        const TPMS_PCR_SELECTION *b = &banks->pcrSelections[i];
         const char *id = rats_identity_from_alg(b->hash);
 
         if (!rats_tpm_has_bank(&app->tpm, b->hash)) {
-            snprintf(errmsg, errlen, "tpm20-pcr-bank %s is configured but the TPM has no PCRs in that bank", id);
-            return SR_ERR_INVAL_ARG;
+            return rats_fail(errmsg, errlen, SR_ERR_INVAL_ARG, "tpm20-pcr-bank %s is configured but the TPM has no PCRs in that bank", id);
         }
-        for (idx = 0; idx < TPM2_MAX_PCRS; idx++) {
-            if ((b->select[idx / 8] & (1u << (idx % 8))) && (idx >= app->tpm.pcr_count)) {
+        for (idx = app->tpm.pcr_count; idx < TPM2_MAX_PCRS; idx++) {
+            if (rats_pcr_isset(b->pcrSelect, idx)) {
                 /* 設定としては許すが、その PCR を要求されると invalid-value になる（テスト E-8） */
                 SRPLG_LOG_WRN(RATS_PLG_NAME, "tpm20-pcr-bank %s contains PCR %u but the TPM has only %" PRIu32 " PCRs",
                         id, idx, app->tpm.pcr_count);
@@ -222,6 +216,25 @@ bytes_to_hex(const uint8_t *in, size_t len, char *out, size_t outlen)
         out[2 * i + 1] = digits[in[i] & 0x0f];
     }
     out[(2 * i < outlen) ? 2 * i : outlen - 1] = '\0';
+}
+
+/* TPM と AK の情報を INF のログに出す。AK の name は、運用者が登録済みの値と照合するためのもの（§3.4 の 4） */
+static void
+log_tpm_info(const struct rats_attester *app)
+{
+    char hex[2 * sizeof(((TPM2B_NAME *)0)->name) + 1];
+    uint32_t i;
+
+    bytes_to_hex(app->tpm.ak_name.name, app->tpm.ak_name.size, hex, sizeof hex);
+    SRPLG_LOG_INF(RATS_PLG_NAME, "TPM 2.0 manufacturer=%s pcr-count=%" PRIu32 "; AK 0x%08" PRIx32 " name=%s",
+            app->tpm.manufacturer, app->tpm.pcr_count, app->conf.ak_handle, hex);
+    for (i = 0; i < app->tpm.banks.count && i < TPM2_NUM_PCR_BANKS; i++) {
+        const TPMS_PCR_SELECTION *s = &app->tpm.banks.pcrSelections[i];
+        const char *id = rats_identity_from_alg(s->hash);
+
+        bytes_to_hex(s->pcrSelect, s->sizeofSelect, hex, sizeof hex);
+        SRPLG_LOG_INF(RATS_PLG_NAME, "TPM bank %s (0x%04x): pcrSelect=%s", id ? id : "?", s->hash, hex);
+    }
 }
 
 /*
@@ -264,9 +277,9 @@ int
 sr_plugin_init_cb(sr_session_ctx_t *session, void **private_data)
 {
     struct rats_attester *app;
-    struct rats_banks banks;
+    TPML_PCR_SELECTION banks;
     const char *conf_path;
-    char err[RATS_ERRLEN], hex[2 * sizeof(((TPM2B_NAME *)0)->name) + 1];
+    char err[RATS_ERRLEN], hex[2 * TPM2_PCR_SELECT_MAX + 1];
     uint32_t i;
     int rc;
 
@@ -299,16 +312,7 @@ sr_plugin_init_cb(sr_session_ctx_t *session, void **private_data)
         rc = SR_ERR_OPERATION_FAILED;
         goto fail;
     }
-    bytes_to_hex(app->tpm.ak_name.name, app->tpm.ak_name.size, hex, sizeof hex);
-    SRPLG_LOG_INF(RATS_PLG_NAME, "TPM 2.0 manufacturer=%s pcr-count=%" PRIu32 "; AK 0x%08" PRIx32 " name=%s",
-            app->tpm.manufacturer, app->tpm.pcr_count, app->conf.ak_handle, hex);
-    for (i = 0; i < app->tpm.banks.count && i < TPM2_NUM_PCR_BANKS; i++) {
-        const TPMS_PCR_SELECTION *s = &app->tpm.banks.pcrSelections[i];
-        const char *id = rats_identity_from_alg(s->hash);
-
-        bytes_to_hex(s->pcrSelect, s->sizeofSelect, hex, sizeof hex);
-        SRPLG_LOG_INF(RATS_PLG_NAME, "TPM bank %s (0x%04x): pcrSelect=%s", id ? id : "?", s->hash, hex);
-    }
+    log_tpm_info(app);
 
     /* 6. sysrepo には自分で接続しない。コールバック用に running のセッションだけ作る */
     rc = sr_session_start(sr_session_get_connection(session), SR_DS_RUNNING, &app->run_sess);
@@ -318,19 +322,16 @@ sr_plugin_init_cb(sr_session_ctx_t *session, void **private_data)
     }
 
     /* 7. running の設定を確かめる */
-    rc = rats_load_pcr_banks(session, &app->conf, &banks, err, sizeof err);
-    if (rc) {
-        SRPLG_LOG_ERR(RATS_PLG_NAME, "running config: %s", err);
-        goto fail;
-    }
-    rc = check_config_against_tpm(app, &banks, err, sizeof err);
-    if (rc) {
+    if ((rc = rats_load_pcr_banks(session, &app->conf, &banks, err, sizeof err)) ||
+            (rc = check_config_against_tpm(app, &banks, err, sizeof err))) {
         SRPLG_LOG_ERR(RATS_PLG_NAME, "running config: %s", err);
         goto fail;
     }
     for (i = 0; i < banks.count; i++) {
-        bytes_to_hex(banks.bank[i].select, sizeof banks.bank[i].select, hex, sizeof hex);
-        SRPLG_LOG_INF(RATS_PLG_NAME, "tpm20-pcr-bank %s: pcrSelect=%s", rats_identity_from_alg(banks.bank[i].hash), hex);
+        const TPMS_PCR_SELECTION *b = &banks.pcrSelections[i];
+
+        bytes_to_hex(b->pcrSelect, b->sizeofSelect, hex, sizeof hex);
+        SRPLG_LOG_INF(RATS_PLG_NAME, "tpm20-pcr-bank %s: pcrSelect=%s", rats_identity_from_alg(b->hash), hex);
     }
 
     /* 8. 購読（すべて app->sub を共有し、1 スレッドで直列に処理される） */
@@ -352,7 +353,8 @@ fail:
     return rc;
 }
 
-/*void sessionを書く必要があるのか*/
+/* 終了時に sysrepo-plugind が呼ぶ。関数の型は sysrepo-plugind が決めているので、使わない session も引数から消せない。
+ * 使わない引数は -Wextra（-Wunused-parameter）で警告になるので、(void)session; と書いて「わざと使っていない」と示す */
 void
 sr_plugin_cleanup_cb(sr_session_ctx_t *session, void *private_data)
 {

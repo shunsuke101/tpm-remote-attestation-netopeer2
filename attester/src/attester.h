@@ -6,7 +6,8 @@
  * ファイルの分担:
  *   plugin.c                                sr_plugin_init_cb / sr_plugin_cleanup_cb（§3.4）、共通の補助関数
  *   conf.c                                  /etc/rats-attester.conf の解析（§3.3）
- *   tpm.c                                   ESAPI のラッパー（§3.4、§3.5、§3.7）
+ *   tpm.c                                   ESAPI のラッパー（§3.4、§3.5、§3.7）、PCR selection の補助関数
+ *   err.h                                   エラーメッセージを書いて戻り値を返す rats_fail()
  *   rats-support-structures.c               /rats-support-structures/tpms/tpm の状態データ（§3.7）
  *   tpm20-challenge-response-attestation.c  RPC 本体（§3.5、§3.6）
  *   log-retrieval.c                         スタブ: operation-not-supported（06 §1）
@@ -19,6 +20,7 @@
 #include <sysrepo.h>
 
 #include "conf.h"
+#include "err.h"
 #include "tpm.h"
 
 /* sysrepo-plugind はファイル名（rats-attester.so）から plugin 名を決める。ログの接頭辞に使う */
@@ -42,17 +44,6 @@ struct rats_attester {
                                    operational なので別に持つ。コールバックは直列なので共有してよい */
 };
 
-/* running の tpm20-pcr-bank（tpm[name=conf.tpm_name] の下）。hash ごとの PCR のビットマップ */
-struct rats_bank {
-    TPM2_ALG_ID hash;
-    uint8_t select[TPM2_PCR_SELECT_MAX];
-};
-
-struct rats_banks {
-    uint32_t count;
-    struct rats_bank bank[TPM2_NUM_PCR_BANKS];
-};
-
 /*
  * 購読の登録。どれも app->sub を共有する。
  * log-retrieval は、スキーマに RPC のノードが無い（feature が無効）ときは警告を出して登録しない。
@@ -63,15 +54,16 @@ int rats_support_structures_subscribe(struct rats_attester *app, sr_session_ctx_
 
 /* --- plugin.c の共通の補助関数 --- */
 
-/* sr_session_set_netconf_error() の薄いラッパー（§3.6）。error-type は "application"、error-path は NULL でもよい */
-void rats_nc_error(sr_session_ctx_t *sess, const char *error_tag, const char *error_path, const char *msg);
+/* sr_session_set_netconf_error() の薄いラッパー（§3.6）。error-type は "application"。error-path と error-info は付けない */
+void rats_nc_error(sr_session_ctx_t *sess, const char *error_tag, const char *msg);
 
 /* RPC のノードがスキーマにあるか（feature で消えていないか） */
 int rats_schema_has_node(sr_session_ctx_t *sess, const char *xpath);
 
-/* running から tpm[name=conf.tpm_name] を読み、certificate[name=conf.certificate_name] があることと、
- * tpm20-pcr-bank を banks に取り出す。sr_error_t を返す（SR_ERR_OK 以外のとき errmsg に理由） */
-int rats_load_pcr_banks(sr_session_ctx_t *sess, const struct rats_conf *conf, struct rats_banks *banks,
+/* running から tpm[name=conf.tpm_name] を読み、certificate[name=conf.certificate_name] があることを確かめて、
+ * tpm20-pcr-bank を banks に取り出す。banks は bank ごとに hash と PCR のビットマップ（PCR 0〜31 の全体なので、
+ * sizeofSelect は TPM2_PCR_SELECT_MAX）。sr_error_t を返す（SR_ERR_OK 以外のとき errmsg に理由） */
+int rats_load_pcr_banks(sr_session_ctx_t *sess, const struct rats_conf *conf, TPML_PCR_SELECTION *banks,
         char *errmsg, size_t errlen);
 
 /* identityref の値（"ietf-tcg-algs:TPM_ALG_SHA256" または "TPM_ALG_SHA256"）と TPM2_ALG_ID の相互変換。

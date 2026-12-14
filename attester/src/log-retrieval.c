@@ -17,7 +17,7 @@ rpc_cb(sr_session_ctx_t *session, uint32_t sub_id, const char *op_path, const st
 {
     (void)sub_id; (void)op_path; (void)input; (void)event; (void)operation_id; (void)output; (void)private_data;
 
-    rats_nc_error(session, "operation-not-supported", NULL,
+    rats_nc_error(session, "operation-not-supported",
             "log-retrieval is not implemented (features bios/ima are disabled on this attester)");
     return SR_ERR_UNSUPPORTED;
 }
