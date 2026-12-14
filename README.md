@@ -10,7 +10,6 @@ NETCONF（netopeer2 + sysrepo）と RFC 9684 の YANG `ietf-tpm-remote-attestati
 |---|---|
 | `attester/` | guest 側。plugin のソース（`src/`）、YANG（`yang/`）、初期設定と NACM（`config/`）、`provision_ak.sh`、systemd の drop-in、導入スクリプト |
 | `verifier/` | host 側。C の Verifier `src/rats-verify.c`、`src/make_challenge.sh`、`templates/`。ビルドすると作業ディレクトリ `build/verifier/`（`rats-verify`、`make_challenge.sh`、`enroll/`、`ref-values/`、`out/`）ができる。詳細は [verifier/README.md](verifier/README.md) |
-| `tests/` | yanglint による検証と、テスト計画への参照 |
 | `CMakeLists.txt`、`CMakeModules/` | attester（guest 向け plugin）と verifier（host 向け `rats-verify`）のビルド。Find モジュールは Netopeer2 から流用（BSD-3） |
 
 ## 依存関係
@@ -35,7 +34,6 @@ client(verifier):
 ```bash
 git clone tpm-remote-attestation-netopeer2
 cd tpm-remote-attestation-netopeer2
-tests/check_yang.sh                     # YANG と初期設定の検証（yanglint）これは消したい
 cmake -S . -B build
 cmake --build build
 cd build
